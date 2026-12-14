@@ -16,6 +16,10 @@ export function tokens(text: string): number {
   return Math.round(thai / 0.95 + (text.length - thai) / 2.2);
 }
 
+// chunk.ts emits 16 lowercase hex digits. The range lets the primary key narrow a prefix even on non-C collations.
+export const chunkIdMatch = (id: string) => id.length === 16 ? 'c.id = $1'
+  : `c.id BETWEEN $1 AND rpad($1, 16, 'f') AND c.id LIKE $1 || '%'`;
+
 const GET_MAX = 6000; // memory_get's default max_chars
 
 /** ≈ tokens memory_get(id) returns with its defaults (around=1, max_chars=6000): the same turns, header and fact provenance. */
@@ -56,7 +60,7 @@ export async function timeline(db: pg.Pool, id: string, o: { before?: number; af
   const [hit] = await q(
     `SELECT c.id, c.turn_uuid, c.source_id, c.seq_from, c.ts, c.project, c.session_id, s.tool, s.kind, f.fid, f.source_uuids, f.project fproject
      FROM chunks c JOIN sources s ON s.id = c.source_id LEFT JOIN facts f ON f.source_id = c.source_id
-     WHERE ${/^[FSI]/.test(id) ? 'f.fid = $1' : id.length === 16 ? 'c.id = $1' : `c.id LIKE $1 || '%'`} AND coalesce(s.hide_as, s.tool) <> ALL($2::text[]) ORDER BY c.seq_from, c.id LIMIT 1`, [id, hide]); // full id: = uses the pkey, LIKE does not
+     WHERE ${/^[FSI]/.test(id) ? 'f.fid = $1' : chunkIdMatch(id)} AND coalesce(s.hide_as, s.tool) <> ALL($2::text[]) ORDER BY c.seq_from, c.id LIMIT 1`, [id, hide]); // full id: = uses the pkey, LIKE does not
   if (!hit) return null;
   // a fact/card note → the chat turn it was distilled from first; a hand-saved fact has none → the note itself
   const [chat] = hit.fid ? await q(
@@ -94,7 +98,10 @@ export async function timeline(db: pg.Pool, id: string, o: { before?: number; af
   const cards = facts.filter((f) => f.kind === 'card');
   const inRound = (f: { seq: number | null }) => rounds.find((r) => f.seq !== null && r.seq <= f.seq && (r.nxt === null || f.seq < r.nxt));
   const outside = facts.filter((f) => f.kind !== 'card' && !inRound(f)), more = outside.slice(0, 6);
-  const cost = await getTokens(db, [...rounds.map((r) => (r.d === 0 ? a.id : r.id)), ...facts.map((f) => f.id), ...near.map((n) => n.id)]);
+  const omitted = new Set(outside.slice(more.length));
+  const cost = await getTokens(db, [
+    ...rounds.map((r) => (r.d === 0 ? a.id : r.id)), ...facts.filter((f) => !omitted.has(f)).map((f) => f.id), ...near.map((n) => n.id),
+  ]);
   const t = (cid: string) => `≈${cost.get(cid) ?? '?'}t`;
 
   const lines: Line[] = cards.map((f) => ({ t: `session card [${f.fid}] ${t(f.id)}: ${gist(f.ctx_header, 64)}`, p: 90, ids: [f.id] }));
@@ -112,7 +119,7 @@ export async function timeline(db: pg.Pool, id: string, o: { before?: number; af
   near.map((n, i) => ({ n, p: 72 - 10 * i })).sort((x, y) => +x.n.ts - +y.n.ts).forEach(({ n, p }) => lines.push({
     t: ` [${n.id}] ${hm(n.ts)} ${app(n.tool, n.kind)} ${t(n.id)}: ${gist(n.ctx_header, 56)}`, p, ids: [n.id], near: true }));
 
-  const head = `[${id}] timeline${chat ? ' → its source chat' : ''}: ${projectName(project ?? '') || 'global'} · ${app(a.tool, a.kind)} · ${day(a.ts)} ` +
+  const head = `[${/^[FSI]/.test(id) ? id : hit.id}] timeline${chat ? ' → its source chat' : ''}: ${projectName(project ?? '') || 'global'} · ${app(a.tool, a.kind)} · ${day(a.ts)} ` +
     `(times UTC) · ≈t = est. tokens of memory_get(id)`;
   const render = (ls: Line[]) => {
     const out = [head, ...ls.map((l) => l.t)];

@@ -18,7 +18,7 @@ const { connect, ROOT } = await import('../src/db.ts');
 const { indexFile } = await import('../src/importer.ts');
 const { writeNote, md5, saveNote, MEMORY_VAULT } = await import('../src/notes.ts');
 const { indexVault } = await import('../src/obsidian.ts');
-const { search, hitLine, snippet, day, deprecatedNames } = await import('../src/search.ts');
+const { search, hitLine, snippet, day, deprecatedNames, dateRange } = await import('../src/search.ts');
 const { hitText, briefLine, nowLine } = await import('../src/mcp.ts');
 const { flagsFor } = await import('../src/accuracy.ts');
 const { toTsvector, words } = await import('../src/thai.ts');
@@ -138,6 +138,33 @@ test('conflict > 7 days: the older side → ✗เลิกใช้ only when t
   const g = await find('kitesync gemmalocal');
   assert.deepEqual(g.map(key), ['Fk0000008', 'Fk0000007']);
   assert.equal(g[1].layer, 'old', '7 d 33 min > 7 days');
+});
+
+test('as_of: a conflict starts affecting verdicts and warnings on the day it becomes valid', async () => {
+  const before = await find('kitepay stripe', { asOf: '2026-09-15' });
+  assert.deepEqual(before.map((h) => [h.fid, h.layer, h.why]), [['Fk0000001', 'use', undefined]]);
+  const items = [{ key: 'x', fid: 'Fk0000001', ts: before[0].ts }];
+  assert.equal((await flagsFor(db, items, [], dateRange(undefined, '2026-09-15').until)).size, 0);
+  const after = await find('kitepay stripe', { asOf: '2026-09-20' });
+  assert.equal(after.find((h) => h.fid === 'Fk0000001')?.layer, 'old');
+  const flags = await flagsFor(db, items, [], dateRange(undefined, '2026-09-20').until);
+  assert.match(flags.get('x')!.tags[0], /CONFLICT.*Fk0000002/);
+});
+
+test('as_of: current path status, undated annotations, later aliases and pending corrections cannot rewrite the past', async () => {
+  await guard();
+  fact('Fv0000001', 'vireoapp ใช้ชื่อเดิม', '2026-09-01T00:00:00Z');
+  fact('Fv0000002', 'vireoapp เปลี่ยนชื่อ', '2026-09-20T00:00:00+07:00', { status: 'pending', review_target: 'Fv0000001' });
+  await indexVault(db, MEMORY_VAULT);
+  await db.query(`INSERT INTO state (k, v) VALUES ($1,$2),($3,$4),($5,$6)`, [
+    'stale:Fv0000001', { paths: ['missing.ts'] }, 'note:vireo', { text: 'annotated' },
+    'identity:d:/vireo', { aliases: [{ old: 'vireoapp', new: 'vireo', since: '2026-09-20' }] }]);
+  const items = [{ key: 'x', fid: 'Fv0000001', turn: 'vireo', project: 'd:/vireo', text: 'vireoapp', ts: new Date('2026-09-01') }];
+  assert.equal((await flagsFor(db, items, [], dateRange(undefined, '2026-09-19').until)).size, 0);
+  const later = (await flagsFor(db, items, [], dateRange(undefined, '2026-09-20').until)).get('x')!;
+  assert.deepEqual(later.tags, ['มีฉบับแก้รออนุมัติ [Fv0000002]']);
+  assert.match(later.lines.join(' '), /vireoapp ในข้อความนี้ = vireo/);
+  assert.match((await flagsFor(db, items, [])).get('x')!.tags.join(' '), /STALE/);
 });
 
 test('deprecation: an older hit naming what a current fact of his says เลิกใช้ → ✗เลิกใช้; an AI-only one only warns', async () => {

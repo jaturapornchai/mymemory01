@@ -97,6 +97,41 @@ test('a new session finds it: Thai paraphrase, English, and full text via memory
   } finally { await m.close(); }
 });
 
+test('compact by default → full → focused get → timeline: same visible ids and one recall per read', async () => {
+  const name = 'compact-read-test', m = await mcp(ENV, name);
+  const rows = async () => (await db.query(
+    'SELECT kind, chunk_id, rank, chars FROM access_log WHERE client = $1 ORDER BY id', [name])).rows;
+  const observed: { kind: string; chunk_id: string; rank: number; chars: number }[] = [];
+  const check = async (kind: string, ids: string[], result: string) => {
+    observed.push(...ids.map((chunk_id, i) => ({ kind, chunk_id, rank: i + 1, chars: result.length })));
+    await until(kind, async () => (await rows()).length >= observed.length, 3000);
+    assert.deepEqual(await rows(), observed);
+  };
+  const q = { query: 'ม้าลายสีม่วง 7731', kind: 'chat' };
+  const ids = (s: string) => [...s.matchAll(/^\[([0-9a-f]{16})\] /gm)].map((m) => m[1]);
+  try {
+    assert.equal((await db.query('SELECT current_schema() AS s')).rows[0].s, SCHEMA);
+    assert.deepEqual(await rows(), []);
+    const result = await m.call('memory_search', q);
+    const hits = ids(result);
+    assert.ok(hits.length && result.includes('7731') && result.includes('src '));
+    await check('search', hits, result);
+    const compact = await m.call('memory_search', { ...q, detail: 'compact' });
+    assert.equal(compact.split('\n').slice(1).join('\n'), result.split('\n').slice(1).join('\n'));
+    await check('search', hits, compact);
+    const full = await m.call('memory_search', { ...q, detail: 'full' });
+    assert.deepEqual(ids(full), hits);
+    await check('search', hits, full);
+    const id = hits[0];
+    const got = await m.call('memory_get', { id, around: 0, max_chars: 2500 });
+    assert.match(got, /7731/);
+    await check('get', [id], got);
+    const timeline = await m.call('memory_get', { id: id.slice(0, 12), view: 'timeline' });
+    assert.ok(timeline.startsWith(`[${id}] timeline`));
+    await check('related', [id], timeline);
+  } finally { await m.close(); }
+});
+
 test('progressive disclosure over stdio: brief search → memory_get view timeline → text, estimates match what get returns', async () => {
   const { tokens } = await import('../src/timeline.ts');
   const m = await mcp();
@@ -110,6 +145,28 @@ test('progressive disclosure over stdio: brief search → memory_get view timeli
     const got = tokens(await m.call('memory_get', { id }));
     assert.ok(Math.abs(Number(est) - got) <= Math.max(5, got * 0.1), `brief ≈${est}t vs memory_get ≈${got}t`);
     assert.equal(await m.call('memory_get', { view: 'timeline', id: 'F99999999' }), 'not found: F99999999');
+  } finally { await m.close(); }
+});
+
+test('zero-hit keyword fallback records one latency and cause without query text or recall', async () => {
+  const m = await mcp({ ...ENV, OLLAMA_URL: 'http://127.0.0.1:1' }, 'empty-search-test');
+  try {
+    assert.match(await m.call('memory_search', { query: 'zqxnohitzz', kind: 'decision' }), /no matches/);
+    await until('empty search timing', async () => (await db.query(
+      "SELECT 1 FROM access_log WHERE client = 'empty-search-test' LIMIT 1")).rowCount === 1, 3000);
+    const r = await db.query(`SELECT chunk_id, turn_uuid, rank, query, semantic, fallback_reason, ms
+      FROM access_log WHERE client = 'empty-search-test'`);
+    assert.equal(r.rowCount, 1);
+    const { ms, ...logged } = r.rows[0];
+    assert.ok(Number.isInteger(ms) && ms >= 0);
+    assert.deepEqual(logged, { chunk_id: null, turn_uuid: null, rank: 1, query: null, semantic: false, fallback_reason: 'unavailable' });
+    const { liveCalls } = await import('../src/brain-live.ts');
+    const calls = (await liveCalls(db, new Date(0), () => null)).filter((item) => item.client === 'empty-search-test');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].hits, []);
+    const stats = await runNode('cli.ts', ['stats', '--latency'], '');
+    assert.match(stats, /zero_hits/);
+    assert.match(stats, /unavailable/);
   } finally { await m.close(); }
 });
 
@@ -142,10 +199,10 @@ test('memory_save → indexed in the background → found by the next session', 
   try { assert.match(await m2.call('memory_search', { query: 'e2e-save-4242 สรุปท้ายงาน' }), /4242/); } finally { await m2.close(); }
 });
 
-test('SessionStart hook injects recent work for the project (≤2000 chars)', async () => {
+test('SessionStart hook injects recent work for the project (≤1450 chars)', async () => {
   const out = await runNode('session-start.ts', [], JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'other', cwd: 'D:\\e2e-proj' }));
   const ctx = JSON.parse(out).hookSpecificOutput.additionalContext as string;
-  assert.ok(ctx.length <= 2000);
+  assert.ok(ctx.length <= 1450);
   assert.match(ctx, /ห้องประชุม/);
 });
 
@@ -211,4 +268,31 @@ test('forget --session removes it for good (re-import skips it)', async () => {
   await runNode('cli.ts', ['import'], '');
   const m = await mcp();
   try { assert.doesNotMatch(await m.call('memory_search', { query: 'ม้าลายสีม่วง 7731' }), /7731/); } finally { await m.close(); }
+});
+
+test('memory_get chunk reads the exact indexed passage past a long turn cutoff', async () => {
+  const { store } = await import('../src/importer.ts');
+  const sid = 'chunk-focus', name = 'chunk-read-test';
+  const log = async () => (await db.query('SELECT kind, chunk_id, chars FROM access_log WHERE client = $1 ORDER BY id', [name])).rows;
+  assert.deepEqual(await log(), []);
+  await store(db, { tool: 'codex', path: 'chunk-focus.jsonl', kind: 'main', sessionId: sid, project: 'd:/e2e-proj',
+    size: 1, mtimeMs: 1, sha256: 'chunk-focus', label: 'long turn', replace: true }, [{
+    uuid: sid, parentUuid: null, seq: 0, role: 'user', ts: '2026-09-29T10:00:00Z',
+    text: 'รายงานการตรวจค้น\n\n' + 'ข้อมูลก่อนหน้า '.repeat(558) + '\n\n' + 'รายละเอียด '.repeat(96) + 'ตัวชี้วัด chunkfocusneedle อยู่ท้ายบทสนทนา',
+  }]);
+  const indexed = await db.query("SELECT id, text FROM chunks WHERE session_id = $1 AND text LIKE '%chunkfocusneedle%'", [sid]);
+  assert.equal(indexed.rowCount, 1);
+  const { id, text } = indexed.rows[0];
+  const m = await mcp(ENV, name);
+  try {
+    const found = await m.call('memory_search', { query: 'chunkfocusneedle', since: '2026-09-29', until: '2026-09-29', limit: 1 });
+    assert.ok(found.includes(`[${id}]`));
+    await until('search recall', async () => (await log()).length >= 1, 3000);
+    assert.deepEqual(await log(), [{ kind: 'search', chunk_id: id, chars: found.length }]);
+    const part = await m.call('memory_get', { id: id.slice(0, 8), view: 'chunk' });
+    assert.ok(part.includes(`[${id}]`) && part.includes('src codex:') && part.endsWith(text));
+    assert.ok(part.length < 1600);
+    await until('chunk recall', async () => (await log()).length >= 2, 3000);
+    assert.deepEqual((await log()).slice(1), [{ kind: 'get', chunk_id: id, chars: part.length }]);
+  } finally { await m.close(); }
 });

@@ -180,6 +180,7 @@ async function main() {
     }
 
     const notes = loadVaultFacts();
+    const factCount = notes.size;
     const byProject = new Map<string, ProjectStats>();
     const statFor = (p: string) => {
       const key = p || '_global';
@@ -206,9 +207,16 @@ async function main() {
 
     // Pass 1: Canonical project normalization, shared external entity related_projects, pending & stuck review_target cleanup
     for (const n of notes.values()) {
-      if (n.edited) continue;
       const oldProject = String(n.fm.project ?? '');
       const oldStatus = String(n.fm.status ?? 'active');
+      const replacement = oldStatus === 'pending' ? notes.get(supersedePendingTo[n.fid]) : undefined;
+      const retireTo = replacement?.fm.status !== 'pending' ? replacement?.fid : undefined;
+      // Exclude unresolved proposals from the in-memory worklist, including later replacement and inheritance passes.
+      if (oldStatus === 'pending' && (n.edited || (!retireTo && !activateKeepTarget.has(n.fid)))) {
+        notes.delete(n.fid);
+        continue;
+      }
+      if (n.edited) continue;
       const oldRev = String(n.fm.review_target ?? '');
       const prevRel = Array.isArray(n.fm.related_projects) ? [...n.fm.related_projects].filter(Boolean) : [];
 
@@ -270,22 +278,15 @@ async function main() {
       }
 
       if (oldStatus === 'pending') {
-        if (supersedePendingTo[n.fid] && notes.has(supersedePendingTo[n.fid])) {
+        if (retireTo) {
           newStatus = 'superseded';
-          newSup = supersedePendingTo[n.fid];
+          newSup = retireTo;
           newRev = '';
           reasons.push(`pending->superseded_by:${newSup}`);
         } else if (activateKeepTarget.has(n.fid)) {
           newStatus = 'active';
           newRev = '';
           reasons.push(`pending->active(keep ${oldRev})`);
-        } else {
-          newStatus = 'active';
-          newRev = '';
-          reasons.push(`pending->active${oldRev ? `(supersedes ${oldRev})` : ''}`);
-          if (oldRev && notes.has(oldRev) && !notes.get(oldRev)!.edited) {
-            explicitSupersedes[oldRev] = n.fid;
-          }
         }
       } else if (oldRev) {
         newRev = '';
@@ -304,7 +305,7 @@ async function main() {
       }
     }
 
-    // Pass 2: Explicit supersedes from config / approved pending notes
+    // Pass 2: Explicit supersedes from config
     for (const [oldFid, byFid] of Object.entries(explicitSupersedes)) {
       const n = notes.get(oldFid);
       if (!n || n.edited || !notes.has(byFid)) continue;
@@ -528,7 +529,8 @@ async function main() {
       ? await db.query(`SELECT lower(project) project, count(*)::int n FROM sources WHERE lower(project) = ANY($1::text[]) GROUP BY 1 ORDER BY 2 DESC`, [pathAliases])
       : { rows: [] };
 
-    console.log(`\n--- SUMMARY ACROSS ALL PROJECTS (${notes.size} fact notes, ${plan.size} notes to update) ---`);
+    console.log(`\n--- SUMMARY ACROSS ALL PROJECTS (${factCount} fact notes, ${plan.size} notes to update) ---`);
+    console.log(`  Pending kept for review: ${factCount - notes.size}`);
     console.log(`  (ก) Superseded notes closing invalid_at: ${totalClosedInvalid}`);
     console.log(`  (ข) Notes restoring kind (fact -> rule/decision): ${totalKindRestored}`);
     console.log(`  (ค) Stuck review_target cleared: ${totalClearedReview}, newly superseded obsolete/conflict notes: ${totalNewlySuperseded}`);

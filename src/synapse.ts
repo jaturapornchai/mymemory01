@@ -12,7 +12,9 @@ import { basename } from 'node:path';
 import type pg from 'pg';
 import { PRIVATE_TOOLS } from './guard.ts';
 import { MEMORY_PROJECT, MEMORY_VAULT } from './notes.ts';
-import { dateRange, isOtherProject, RANK, type Hit } from './search.ts';
+import { CHUNK_PF, dateRange, inProjectFilter, isOtherProject, PF, RANK, type Hit, type ProjectFilter } from './search.ts';
+import { factAt } from './accuracy.ts';
+import { resolveProjectInput } from './projects.ts';
 
 const HIDDEN = `(SELECT id FROM sources WHERE coalesce(hide_as, tool) = ANY($1::text[]))`;
 
@@ -246,10 +248,10 @@ function graphOf(db: pg.Pool): Promise<Graph> {
 }
 
 export type Seed = { chunkId: string; a: number; sourceId?: number };
-export type AssocFilters = { project?: string; since?: string; until?: string; asOf?: string; kind?: string; before?: Date; own?: { since: Date; tool: string; project: string } };
+export type AssocFilters = { project?: string; projectFilter?: ProjectFilter; since?: string; until?: string; asOf?: string; kind?: string; before?: Date; own?: { since: Date; tool: string; project: string } };
 export type AssocChunk = { id: string; source_id: string; turn_uuid: string; ts: Date | null; project: string; session_id: string; text: string;
   tool: string; src_kind: string; status: string | null; fid: string | null; kind: string | null; fact_project: string | null;
-  related_projects?: string[] | null; superseded_by: string | null; review_target: string | null; db_stale?: boolean };
+  related_projects?: string[] | null; superseded_by: string | null; review_target: string | null; db_stale?: boolean; in_project_family?: boolean };
 export type Assoc = { chunk: AssocChunk; via: string; kind: string; act: number; sim?: number }; // sim = cosine to o.qvec
 
 /**
@@ -304,8 +306,11 @@ export async function associate(db: pg.Pool, seeds: Seed[], o: { hide: string[];
   if (!top.length) return [];
   const { since, until } = dateRange(f.since, f.until);
   const asOf = f.asOf ? dateRange(undefined, f.asOf, 'as_of').until : null;
+  const pf = f.projectFilter ?? (f.project ? await resolveProjectInput(db, f.project) : undefined);
+  const project = pf?.isGlobal ? '__global__' : pf?.substr || f.project?.toLowerCase() || null;
   const fetchLimit = o.currentProject ? limit * 3 : limit;
   const rows = (await db.query(`
+    WITH ${PF('$16')}
     SELECT o.ord, c.id, c.source_id, c.turn_uuid, c.ts, c.project, c.session_id, c.text, s.tool, s.kind src_kind,
            CASE WHEN $14::timestamptz IS NOT NULL AND s.status = 'superseded' THEN 'active' ELSE s.status END AS status,
            fa.fid, fa.kind, fa.project fact_project, fa.related_projects,
@@ -316,20 +321,22 @@ export async function associate(db: pg.Pool, seeds: Seed[], o: { hide: string[];
     FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY o(src, via, ord) JOIN sources s ON s.id = o.src LEFT JOIN facts fa ON fa.source_id = o.src
     CROSS JOIN LATERAL (
       SELECT c.* FROM chunks c WHERE c.source_id = o.src
-        AND ($3::text IS NULL OR c.project LIKE '%' || $3 || '%' OR o.src IN (SELECT source_id FROM facts WHERE project LIKE '%' || $3 || '%' OR scope = 'global'))
+        AND ${CHUNK_PF('$15')}
         AND ($4::timestamptz IS NULL OR c.ts >= $4) AND ($5::timestamptz IS NULL OR c.ts < $5) AND ($6::timestamptz IS NULL OR c.ts < $6)
         AND ($14::timestamptz IS NULL OR c.ts < $14 OR fa.fid IS NOT NULL)
         AND ($7::timestamptz IS NULL OR c.ts < $7 OR c.project IS DISTINCT FROM $8 OR s.tool <> $9)
       ORDER BY c.embedding <=> coalesce($12::halfvec, (SELECT embedding FROM chunks WHERE id = o.via)) NULLS LAST, c.seq_from, c.id LIMIT 1) c
     WHERE coalesce(s.hide_as, s.tool) <> ALL($10::text[]) AND s.status IS DISTINCT FROM 'rejected'
       AND ($13::text IS NULL OR ($13 = 'chat' AND s.tool <> 'obsidian') OR ($13 = 'note' AND s.tool = 'obsidian' AND fa.fid IS NULL) OR fa.kind = $13)
-      AND ($14::timestamptz IS NULL OR fa.fid IS NULL OR (fa.valid_at < $14 AND (fa.invalid_at IS NULL OR fa.invalid_at > $14) AND (fa.expired_at IS NULL OR fa.expired_at > $14) AND NOT (s.status = 'superseded' AND fa.invalid_at IS NULL AND fa.expired_at IS NULL)))
+      AND ($14::timestamptz IS NULL OR fa.fid IS NULL OR ${factAt('fa', 's', '$14')})
     ORDER BY o.ord LIMIT $11`,
-  [top.map(([id]) => id), top.map(([, x]) => x.viaChunk), f.project?.toLowerCase() || null, since, until, f.before ?? null,
-    f.own?.since ?? null, f.own?.project ?? null, f.own?.tool ?? null, o.hide, fetchLimit, o.qvec ?? null, f.kind ?? null, asOf])).rows;
+  [top.map(([id]) => id), top.map(([, x]) => x.viaChunk), project, since, until, f.before ?? null,
+    f.own?.since ?? null, f.own?.project ?? null, f.own?.tool ?? null, o.hide, fetchLimit, o.qvec ?? null, f.kind ?? null, asOf,
+    pf?.family ?? [], pf ? [...pf.family, ...pf.sharedPeers] : []])).rows as (AssocChunk & { ord: string; sim: number | null })[];
   const out = rows.map(({ ord, sim, ...chunk }) => {
     const x = top[Number(ord) - 1][1];
-    const scale = isOtherProject(chunk, f.project ? undefined : o.currentProject, o.query) ? RANK.otherProject : 1;
+    if (pf) chunk.in_project_family = inProjectFilter(chunk, pf);
+    const scale = isOtherProject(chunk, o.currentProject, o.query) ? RANK.otherProject : 1;
     return { chunk, via: x.via, kind: x.kind, act: x.a * scale, ...(sim != null && { sim: Number(sim) }) };
   });
   return o.currentProject ? out.sort((a, b) => b.act - a.act).slice(0, limit) : out;

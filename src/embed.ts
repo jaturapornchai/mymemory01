@@ -58,33 +58,51 @@ const QUERY_CACHE_TTL_MS = 10 * 60_000;
 const queryVecCache = new Map<string, { at: number; vec: number[] }>();
 export function clearEmbedCache() { queryVecCache.clear(); }
 
-/** Hot-path query vector, or null = search keyword-only. After waitMs: model resident = GPU busy → drop the request (late
- *  ones pile up and slow the next searches) and go keyword-only; not resident = loading (keep_alive expired, app restart,
- *  spawn warm-up) → wait ≤4 s and never abort: an abort also cancels Ollama's model load, so every later search stayed
- *  keyword-only (~20 recall points lost) until some other process reloaded the model. */
-export async function embedQuery(text: string, waitMs: number, useCache = false): Promise<number[] | null> {
-  const key = useCache ? `${EMBED_MODEL}\0${text.trim()}` : '';
-  if (useCache && key) {
-    const hit = queryVecCache.get(key);
-    if (hit && Date.now() - hit.at < QUERY_CACHE_TTL_MS) {
-      queryVecCache.delete(key);
-      queryVecCache.set(key, hit);
-      return hit.vec;
+export type EmbedFallback = 'unavailable' | 'embed_error' | 'busy_timeout' | 'cold_timeout';
+type QueryEmbedding = { vec: number[] | null; reason?: EmbedFallback };
+const inFlight = new Map<string, Promise<QueryEmbedding>>();
+
+/** A busy resident model should not accumulate late queries. A cold load must continue even if we stop waiting. */
+async function queryEmbedding(text: string, waitMs: number): Promise<QueryEmbedding> {
+  const busy = new AbortController();
+  const pending = embed([text], 60_000, busy.signal).then<QueryEmbedding, QueryEmbedding>(
+    ([vec]) => vec?.length ? { vec } : { vec: null, reason: 'embed_error' },
+    (e) => ({ vec: null, reason: e instanceof TypeError ? 'unavailable' : 'embed_error' }));
+  const quick = await Promise.race([pending, wait(waitMs, undefined)]);
+  if (quick) return quick;
+  // If the reply arrives while checking residency it is still usable.
+  const ready = await Promise.race([pending, resident()]);
+  if (typeof ready !== 'boolean') return ready;
+  if (ready) { busy.abort(); return { vec: null, reason: 'busy_timeout' }; }
+  return Promise.race([pending, wait<QueryEmbedding>(COLD_WAIT_MS, { vec: null, reason: 'cold_timeout' })]);
+}
+
+export async function embedQuery(text: string, waitMs: number, useCache = false,
+  onFallback?: (reason: EmbedFallback) => void): Promise<number[] | null> {
+  const key = `${EMBED_MODEL}\0${text.trim()}`;
+  const hit = useCache && queryVecCache.get(key);
+  if (hit && Date.now() - hit.at < QUERY_CACHE_TTL_MS) {
+    queryVecCache.delete(key);
+    queryVecCache.set(key, hit);
+    return hit.vec;
+  }
+  const request = `${waitMs}\0${key}`;
+  let pending = useCache ? inFlight.get(request) : undefined;
+  if (!pending) {
+    pending = queryEmbedding(text, waitMs);
+    if (useCache) {
+      pending = pending.finally(() => inFlight.delete(request));
+      inFlight.set(request, pending);
     }
   }
-  const busy = new AbortController();
-  const p = embed([text], 60_000, busy.signal).then((e) => e[0], () => null);
-  const quick = await Promise.race([p, wait(waitMs, undefined)]);
-  let out: number[] | null;
-  if (quick !== undefined) out = quick;
-  else if (await resident()) { busy.abort(); return null; }
-  else out = await Promise.race([p, wait(COLD_WAIT_MS, null)]);
-  if (useCache && key && out) {
+  const result = await pending;
+  if (result.reason) onFallback?.(result.reason);
+  if (useCache && result.vec) {
     queryVecCache.delete(key);
-    queryVecCache.set(key, { at: Date.now(), vec: out });
+    queryVecCache.set(key, { at: Date.now(), vec: result.vec });
     if (queryVecCache.size > QUERY_CACHE_MAX) queryVecCache.delete(queryVecCache.keys().next().value!);
   }
-  return out;
+  return result.vec;
 }
 
 /** Is the embed model loaded in Ollama? Unknown (error/slow) → true, i.e. don't wait. */

@@ -22,7 +22,7 @@ Run these first, in this order. Stop at the first one that says stop.
    The first line must be `forgot sources: <n>`; lines after it (`daily notes you edited …` and file names) are
    information. Any other first line (an empty variable prints a usage error): stop and say so.
 
-2. `date +%H%M` between `0245` and `0445`: stop with "ข้าม: ชนช่วง nightly 03:30". The 03:30 nightly (DeepSeek) is the
+2. `date +%H%M` between `0245` and `0445`: stop with "ข้าม: ชนช่วง nightly 03:30". The 03:30 nightly is the
    backup and would dream the same chats at the same time.
 
 ## 2. Start the run

@@ -43,7 +43,7 @@ const PUBLIC_DOMAINS = new Set([
 
 /** Extract shared external account/analytics IDs (Google Ads, GA4, GTM, AW, Meta act_) and owned web domains. */
 export function extractSharedEntities(text: string): { ids: string[]; domains: string[]; idQueries: string[] } {
-  const clean = text.replace(/[\w.+-]+@[a-z0-9.-]+/gi, ' ');
+  const clean = text.includes('@') ? text.replace(/[\w.+-]+@[a-z0-9.-]+/gi, ' ') : text;
   const ids = new Set<string>(), domains = new Set<string>(), idQueries = new Set<string>();
   const addAcctDigits = (a: string, b: string, c: string) => {
     const compact = `${a}${b}${c}`, hyph = `${a}-${b}-${c}`;
@@ -67,7 +67,7 @@ export function extractSharedEntities(text: string): { ids: string[]; domains: s
       if (tail && tail.length >= 6) idQueries.add(`'${tail}'`); // exact rare ID tail avoids scanning common single-letter 'g'
     }
   }
-  for (const m of clean.matchAll(/(?<![@\w.-])(?:https?:\/\/)?(?:[a-z0-9-]+\.)*([a-z0-9][a-z0-9-]{2,}\.(?:co\.th|in\.th|ac\.th|go\.th|or\.th|com|net|org|ai|io|app|dev|me|asia|shop|store|online|site|tech|cloud))\b/gi)) {
+  if (clean.includes('.')) for (const m of clean.matchAll(/(?<![@\w.-])(?:https?:\/\/)?(?:[a-z0-9-]+\.)*([a-z0-9][a-z0-9-]{2,}\.(?:co\.th|in\.th|ac\.th|go\.th|or\.th|com|net|org|ai|io|app|dev|me|asia|shop|store|online|site|tech|cloud))\b/gi)) {
     const d = m[1].toLowerCase();
     if (!PUBLIC_DOMAINS.has(d)) domains.add(`dom:${d}`);
   }

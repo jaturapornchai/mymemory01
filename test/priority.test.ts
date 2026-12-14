@@ -100,6 +100,27 @@ test('project filter keeps the curated facts of that project (their chunks live 
   assert.ok(hits.some((h) => !h.fid), 'and its chats');
 });
 
+test('explicit project keeps substring matches as evidence without applying a sibling project’s rules', async () => {
+  await guard();
+  dreamFact('F10000001', 'scopecheckkey primary', { kind: 'rule' });
+  dreamFact('F10000002', 'scopecheckkey sibling', { kind: 'rule', project: 'd:/demo2', pinned: 'true' });
+  dreamFact('F10000003', 'scopecheckkey nested', { kind: 'rule', project: 'd:/demo/sub' });
+  dreamFact('F10000004', 'scopecheckkey universal', { kind: 'rule', scope: 'global', project: '' });
+  dreamFact('F10000005', 'scopecheckkey shared', { kind: 'rule', project: 'd:/partner', related_projects: ['d:/demo'] });
+  await indexVault(db, MEMORY_VAULT);
+  await db.query("INSERT INTO state (k, v) VALUES ('project:aliases', $1)", [{ 'legacy-demo': 'd:/demo' }]);
+  const { clearResolverCache } = await import('../src/projects.ts');
+  clearResolverCache();
+  for (const project of ['D:\\demo', 'demo', 'legacy-demo']) {
+    const { hits } = await search(db, 'scopecheckkey demo2', { project, currentProject: 'd:/demo2', semantic: false, limit: 8 });
+    const byId = new Map(hits.map(h => [h.fid, h.layer]));
+    assert.equal(byId.get('F10000002'), 'memo', project);
+    for (const id of ['F10000001', 'F10000003', 'F10000004']) assert.equal(byId.get(id), 'use', project);
+    if (project !== 'demo') assert.equal(byId.get('F10000005'), 'use', project);
+    assert.notEqual(hits[0]?.fid, 'F10000002', project);
+  }
+});
+
 test('dream neighbour lookup (tier: 0) ranks by similarity, not by the priority tier', async () => {
   // 'เคย ': a question about the past keeps rank order (layers() would list the fact holding all 3 words first)
   const fids = async (tier?: number) => (await search(db, 'เคย zuluterm yankeeterm xrayterm', { project: MEMORY_PROJECT, limit: 12, semantic: false, perSession: 1, tier }))

@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS access_log (
   id       bigserial PRIMARY KEY,
   ts       timestamptz NOT NULL DEFAULT now(),
   kind     text NOT NULL,                    -- search | get | related
-  chunk_id text NOT NULL,
+  chunk_id text,                             -- null for a zero-hit search timing
   rank     int,                              -- position in the result list (search)
   query    text,                             -- redacted, ≤300 chars (local only, never exported)
   session  text,                             -- MCP process = one Claude session
@@ -191,6 +191,8 @@ CREATE INDEX IF NOT EXISTS access_log_node ON access_log (turn_uuid, ts);
 ALTER TABLE access_log ADD COLUMN IF NOT EXISTS tool text;      -- search | get | related | timeline (timeline logs kind 'related')
 ALTER TABLE access_log ADD COLUMN IF NOT EXISTS ms int;         -- call start → reply text ready
 ALTER TABLE access_log ADD COLUMN IF NOT EXISTS semantic boolean; -- search: false = keyword-only fallback (embedder busy/down)
+ALTER TABLE access_log ALTER COLUMN chunk_id DROP NOT NULL;
+ALTER TABLE access_log ADD COLUMN IF NOT EXISTS fallback_reason text; -- enum from embed.ts, never raw errors
 ALTER TABLE access_log ADD COLUMN IF NOT EXISTS chars int;      -- reply text length the calling AI got (its token cost); null on related
 GRANT SELECT ON facts, review_queue TO memhub_ro;
 

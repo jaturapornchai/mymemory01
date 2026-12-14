@@ -122,6 +122,7 @@ async function look(name: string, env?: Record<string, string>) {
       const id = ids[sid].chunk;
       for (const k of [id, id.slice(0, 8)]) {
         out[`get ${sid} ${k.length}`] = await m.call('memory_get', { id: k });
+        out[`get chunk ${sid} ${k.length}`] = await m.call('memory_get', { view: 'chunk', id: k });
         out[`related ${sid} ${k.length}`] = await m.call('memory_get', { view: 'related', id: k });
         out[`timeline ${sid} ${k.length}`] = await m.call('memory_get', { view: 'timeline', id: k });
       }
@@ -158,6 +159,7 @@ test('MCP: Claude Code / Claude Desktop on Anthropic see them, labelled, still r
     assert.match(o['dated brief'], /Google Maps timeline/, name);
     assert.match(o.early, /^ตอนนี้ [^\n]*\n\nno matches/, name);
     assert.match(o['bad until'], /until must be an ISO date/, name);
+    assert.match(o['get chunk gmail:t1 16'], /gmail marker.*\[REDACTED:otp\]/s, name);
     assert.match(o['get gmail:t1 16'], /gmail marker.*\[REDACTED:otp\]/s, name);
     assert.doesNotMatch(o['timeline google-timeline 8'], /^not found/, name);
     assert.match(o.related, /gmailthreadlink/, name);

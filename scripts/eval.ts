@@ -9,7 +9,7 @@
 //   chat: shown), ans = % of the raw answer_gist terms visible anywhere in the text; "w" = weighted by real calls in access_log.
 // usage: node scripts/eval.ts [questions.json] [--priority eval/priority.json] [--no-raw] [--dump dir] [--json file] [--brief]
 //   --dump: write each judge question's limit-8 MCP output to dir/<id>.txt   --json: append this run's metrics to file
-//   --brief: also memory_search detail:"brief" vs full at limits 3/6/8: chars, ≈tokens, % gold visible by id, ≈tokens of search +
+//   --brief: compare compact, brief and full at limits 3/6/8: chars, ≈tokens, % gold visible by id, ≈tokens of search +
 //            memory_get(gold) and how often that beats full alone, % answer terms visible (raw) (extra searches)
 //   env: EVAL_BEFORE=ISO (freeze corpus + clock), EVAL_SPLIT=tune|holdout|all (one split only), EVAL_PER_SESSION, EVAL_PROJECT (raw set only),
 //        EVAL_SEARCH=path (alternate search module, e.g. a baseline copy), EVAL_MCP=path (alternate searchText/hitText: the baseline's output format)
@@ -45,7 +45,8 @@ if (arg.compare) { compare(positionals[0], positionals[1]); process.exit(); }
 if (!['raw', 'detail', 'assoc'].includes(arg.set!)) throw new Error(`--set raw|detail|assoc, not ${arg.set}`);
 const mod: typeof current = process.env.EVAL_SEARCH ? await import(pathToFileURL(resolve(process.env.EVAL_SEARCH)).href) : current;
 const ui: any = process.env.EVAL_MCP ? await import(pathToFileURL(resolve(process.env.EVAL_MCP)).href) : view;
-const { hitText, searchText }: typeof view = ui;
+const { hitText, searchText: fullText }: typeof view = ui;
+const searchText: typeof view.compactText = ui.compactText ?? fullText; // older EVAL_MCP modules defaulted to full
 type Gold = { source_id: number; seq: number; end_seq: number };
 type Item = { id: string; type: string; split: string; question: string; gold?: any; answer?: string; skip?: boolean; cue?: Gold; stratum?: string; edge_kinds_at_build?: string[] };
 const db = connect('ro');
@@ -55,7 +56,7 @@ if (process.env.EVAL_EF_SEARCH) (db as any).options.options += ` -c hnsw.ef_sear
 const hide = [...PRIVATE_TOOLS]; // what search() hides from eval (showPrivate unset)
 const K = 10;
 const LIMITS = [3, 5, 6, 8];
-const BRIEF_LIMITS = [3, 6, 8]; // --brief (MCP caps both modes at 8, default 6)
+const BRIEF_LIMITS = [3, 6, 8]; // --brief (MCP caps all modes at 8, default 6)
 const perSession = process.env.EVAL_PER_SESSION ? Number(process.env.EVAL_PER_SESSION) : undefined;
 const before = process.env.EVAL_BEFORE ? new Date(process.env.EVAL_BEFORE) : new Date();
 const md5 = (s: string) => createHash('md5').update(s).digest('hex');
@@ -308,7 +309,8 @@ for (const it of todo) {
       // chunk memory_get(gold id) reads: the fact's own chunk, else the chat chunk (getTokens = its ≈tokens)
       const getId = it.type === 'fact' || it.type === 'currency' ? res.hits.find((h) => h.fid === it.gold.fid)?.id : ids[0];
       const cost = await getTokens(db, [...res.hits.map((h) => h.id), ...(getId ? [getId] : [])]);
-      const texts = { full: searchText(res.hits, it.question, res.semantic), brief: view.briefText(res.hits, it.question, res.semantic, cost) };
+      const texts = { full: fullText(res.hits, it.question, res.semantic), compact: searchText(res.hits, it.question, res.semantic),
+        brief: view.briefText(res.hits, it.question, res.semantic, cost) };
       for (const [mode, t] of Object.entries(texts)) {
         const vis = ids.some((x) => t.includes(`[${x}]`));
         row.B[`${mode}@${l}`] = { chars: t.length, tok: tokens(t), vis: vis ? 100 : 0,
@@ -415,15 +417,15 @@ if (arg.brief) { // chars/tokens over every item; visibility over items with a g
   const def = (v: (number | undefined)[]) => v.filter((x): x is number => x !== undefined);
   for (const k of Object.keys(rows[0].B!)) {
     const g = rows.filter((x) => x.type !== 'judge');
-    const got = rows.filter((x) => x.B![k].get !== undefined), full = k.replace('brief', 'full'); // get = only where gold is visible
+    const got = rows.filter((x) => x.B![k].get !== undefined), full = k.replace(/^(brief|compact)/, 'full'); // get = only where gold is visible
     R.brief[k] = { chars: r1(mean(rows.map((x) => x.B![k].chars)), 0), tok: r1(mean(rows.map((x) => x.B![k].tok)), 0), vis: r1(mean(g.map((x) => x.B![k].vis))),
       get: r1(mean(got.map((x) => x.B![k].get!)), 0), getN: got.length, ans: r1(mean(def(rows.map((x) => x.B![k].ans)))),
-      // brief only pays off when search + memory_get(gold) is cheaper than the full search alone
+      // a shorter view only pays off when search + memory_get(gold) is cheaper than the full search alone
       ...(k !== full && got.length ? { getOverFull: r1((100 * got.filter((x) => x.B![k].get! > x.B![full].tok).length) / got.length) } : {}) };
   }
-  console.log(`brief vs full (n=${rows.length}, vis n=${rows.filter((x) => x.type !== 'judge').length}, ans n=${def(rows.map((x) => x.B![`full@${BRIEF_LIMITS[0]}`].ans)).length}, ≈t = timeline.ts estimate):\n` +
+  console.log(`compact vs brief vs full (n=${rows.length}, vis n=${rows.filter((x) => x.type !== 'judge').length}, ans n=${def(rows.map((x) => x.B![`full@${BRIEF_LIMITS[0]}`].ans)).length}, ≈t = timeline.ts estimate):\n` +
     Object.entries(R.brief).map(([k, v]: [string, any]) => `  ${k.padEnd(9)} chars ${String(v.chars).padStart(5)}  ≈t ${String(v.tok).padStart(5)}  gold visible ${v.vis}%` +
-      `  +get(gold) ≈t ${String(v.get).padStart(5)} (n=${v.getN})  answer terms ${v.ans}%${v.getOverFull !== undefined ? `  brief+get > full alone ${v.getOverFull}%` : ''}`).join('\n'));
+      `  +get(gold) ≈t ${String(v.get).padStart(5)} (n=${v.getN})  answer terms ${v.ans}%${v.getOverFull !== undefined ? `  search+get > full alone ${v.getOverFull}%` : ''}`).join('\n'));
   for (const type of ['raw', 'fact', 'currency', 'cross', 'agent']) {
     const g = rows.filter((x) => x.type === type);
     if (g.length) console.log(`  vis ${type.padEnd(8)} n=${String(g.length).padStart(3)}  ${Object.keys(R.brief).map((k) => `${k} ${r1(mean(g.map((x) => x.B![k].vis)))}`).join('  ')}`);

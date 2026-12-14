@@ -96,3 +96,20 @@ test('brain-serve --open: no token needed, /live.json empty, secret questions re
     if (existsSync(join(ROOT, 'web', 'out', 'connect.html'))) assert.ok((await call('/connect')).body.includes('/mcp/claude'), '/connect serves connect.html');
   } finally { p.kill(); }
 });
+
+test('brain-serve --host: binds requested host and still enforces Host header guard', async () => {
+  const hp = await freePort();
+  const call = (path: string, host: string) => new Promise<number>((resolve, reject) => {
+    request({ host: '127.0.0.1', port: hp, path, headers: { host } }, (res) => { res.resume(); resolve(res.statusCode ?? 0); }).on('error', reject).end();
+  });
+  const p = spawn(process.execPath, [join(ROOT, 'src', 'cli.ts'), 'brain-serve', '--open', '--host', '127.0.0.1', '--port', String(hp)],
+    { cwd: ROOT, env: { ...process.env, MEMHUB_PG_PORT: '1' } });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      p.stdout.on('data', (d) => { if (String(d).includes(`127.0.0.1:${hp}`)) resolve(); });
+      p.on('exit', (c) => reject(new Error(`brain-serve exited ${c}`)));
+    });
+    assert.equal(await call('/live.json', `127.0.0.1:${hp}`), 200);
+    assert.equal(await call('/live.json', `evil.example:${hp}`), 403);
+  } finally { p.kill(); }
+});

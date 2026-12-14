@@ -1,4 +1,4 @@
-// SessionStart hook: inject ≤2000 chars — ลุงจืด's rules/pinned facts for this project (+ global), the other-app line, the
+// SessionStart hook: inject ≤1450 chars plus project identity — ลุงจืด's rules/pinned facts for this project (+ global), the other-app line, the
 // last session cards, and prompts of sessions not dreamt yet. Not logged as a use (access_log); the ids it injected go to
 // injections (cli stats --injected). Any failure → inject nothing.
 // Claude Code runs it as is; Codex / Gemini CLI / ZCode with `--app <name>` (same stdin JSON, same hookSpecificOutput reply).
@@ -14,7 +14,7 @@ import { resolveProjectInput } from './projects.ts';
 import { cutAtWord } from './notes.ts';
 import { hiddenNameMask } from './search.ts';
 
-const MAX_CHARS = 2000;
+const MAX_CHARS = 1450;
 // cut on a word boundary: a 180-char hard cut split 47 of 76 long rules mid-word and dropped ห้าม/ยกเว้น after the cut in 19
 const flat = (s: string, n: number) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length > n ? cutAtWord(t, n - 1).trimEnd() + '…' : t; };
 // health line: hours before a job counts as stale, and the fix for a known error
@@ -28,6 +28,30 @@ const HINTS: [RegExp, string][] = [[/\b(?:ollama|deepseek) (?:402|429)\b|usage l
   [/\b(?:ollama|deepseek) 401\b/i, ' (API key ใช้ไม่ได้)'], [/oauth|authenticat|credential|\/login/i, ' (แก้: claude /login)'],
   [/ollama|^embed: .*(?:fetch failed|ECONNREFUSED)/i, ' (เปิด Ollama)']];
 const app = process.argv.includes('--app') ? process.argv[process.argv.indexOf('--app') + 1] ?? '' : 'claude-code';
+
+type Line = [id: string, text: string];
+function section(title: string, lines: Line[], total = lines.length) {
+  return { title, lines, total, ids: [] as string[], body: '', text: '' };
+}
+
+/** Reserve the top item of each category before filling spare room with lower-ranked items. The warning suffix and
+ * the id must stay on the same line as the claim. Only accepted lines count towards the injection log. */
+function fit(room: number, priority: ReturnType<typeof section>[], order: ReturnType<typeof section>[]) {
+  function add(group: ReturnType<typeof section>, index: number) {
+    const [id, line] = group.lines[index];
+    const body = `${group.body || `\n${group.title}`}\n${line}`;
+    const more = group.total - group.ids.length - 1;
+    const text = body + (more ? `\n- …อีก ${more} ข้อ (memory_search)` : '');
+    const cost = text.length - group.text.length;
+    if (cost > room) return;
+    room -= cost;
+    group.ids.push(id);
+    group.body = body;
+    group.text = text;
+  }
+  for (const group of priority) if (group.lines.length) add(group, 0);
+  for (const group of order) for (let i = 1; i < group.lines.length; i++) add(group, i);
+}
 
 /** Codex exec (`codex exec`, e.g. gpt-image-2 / gpt-ask.py) and Codex subagents write session_meta before SessionStart runs. */
 function isCodexSubOrExec(session: string, ev: Record<string, any>): boolean {
@@ -55,7 +79,6 @@ try {
   let raw = '';
   for await (const c of process.stdin) raw += c;
   const ev = JSON.parse(raw);
-  const project = normProject(String(ev.cwd ?? process.cwd()));
   const session = String(ev.session_id ?? '');
   const source = String(ev.source ?? ''); // Claude Code: startup | resume | clear | compact | fork
   if (ev.agent_id || (app === 'codex' && isCodexSubOrExec(session, ev))) process.exit(0); // subagent or headless codex exec
@@ -67,59 +90,54 @@ try {
     await db.end();
     process.exit(0);
   }
+  const project = normProject(String(ev.cwd ?? process.cwd()));
   const [resolved, rawChain] = await Promise.all([
     resolveProjectInput(db, project).catch(() => null),
     resolveProjectChain(db, project),
   ]);
   const chain = [...new Set([...(resolved?.family ?? []), ...rawChain, ...projectTree(project)])];
   const factChain = [...new Set([...chain, ...(resolved?.sharedPeers ?? [])])];
-  const body = `(SELECT t.text_redacted FROM turns t WHERE t.source_id = s.id LIMIT 1)`;
-  // this folder's facts, then each folder above it, then shared-account peers, then global ones (NULL sorts last)
+  const hidden = [...PRIVATE_TOOLS];
+  const identity = identityOf(db, chain, hidden).catch(() => null);
+  const local = `(f.project = ANY($1::text[]) OR f.related_projects && $1::text[])`;
+  const shared = `(${local} OR f.scope = 'global')`;
   const near = `CASE WHEN f.scope IS DISTINCT FROM 'global' THEN coalesce(array_position($1::text[], f.project), 99) END`;
-  const unmuted = `NOT EXISTS (SELECT 1 FROM state m WHERE m.k = 'mute:' || f.fid)`; // memory_save mute (cli.ts mute)
-  const freshFact = `NOT EXISTS (SELECT 1 FROM state st WHERE st.k = 'stale:' || f.fid)`; // non-stale rules rank ahead of stale ones
+  const freshFact = `NOT EXISTS (SELECT 1 FROM state st WHERE st.k = 'stale:' || f.fid)`;
+  // Read only the candidates we can show. Count after privacy, mute and identity filters so "…อีก N" stays exact.
+  const candidates = async (filter: string, order: string, limit: number, projects = factChain) => db.query(
+    `SELECT f.fid, f.valid_at, greatest(cardinality(f.session_ids), 1)::int n, count(*) OVER ()::int total,
+            (SELECT t.text_redacted FROM turns t WHERE t.source_id = s.id LIMIT 1) txt
+     FROM facts f JOIN sources s ON s.id = f.source_id
+     WHERE ${filter} AND coalesce(s.status, 'active') = 'active' AND coalesce(s.hide_as, s.tool) <> ALL($2::text[])
+       AND NOT EXISTS (SELECT 1 FROM state m WHERE m.k = 'mute:' || f.fid) AND f.fid <> $3
+     ORDER BY ${order}, f.fid LIMIT $4`, [projects, hidden, (await identity)?.fid ?? '', limit]);
   const [rules, prefs, model, cards, recent, otherApp, health, id, mask] = await Promise.all([
-    // this project's rules before global ones: the 15 global rules (importance 8-9) took the top slots in every project, and
-    // most of them restate ~/.agents/AGENTS.md, which every AI here already loads. 8 shown at most; the rest feed "…อีก N"
-    db.query(
-      `SELECT f.fid, f.kind, ${body} txt FROM facts f JOIN sources s ON s.id = f.source_id
-       WHERE (f.project = ANY($1::text[]) OR f.related_projects && $1::text[] OR f.scope = 'global') AND (f.pinned OR f.kind IN ('rule', 'feedback'))
-         AND coalesce(s.status, 'active') = 'active' AND ${unmuted} AND coalesce(s.hide_as, s.tool) <> ALL($2::text[]) -- dreamed from a chat hidden later (importer.hideDreamed)
-       ORDER BY f.pinned DESC, (${freshFact}) DESC, ${near}, f.importance DESC NULLS LAST, f.created_at DESC, f.fid LIMIT 30`, [factChain, [...PRIVATE_TOOLS]]),
-    db.query( // what ลุงจืด prefers (he said it, or picked it from an AI's options): this project first, then most sessions behind it
-      `SELECT f.fid, ${body} txt, greatest(cardinality(f.session_ids), 1)::int n
-       FROM facts f JOIN sources s ON s.id = f.source_id
-       WHERE (f.project = ANY($1::text[]) OR f.related_projects && $1::text[] OR f.scope = 'global') AND f.kind = 'preference' AND NOT f.pinned -- pinned ones are already rules above
-         AND coalesce(s.status, 'active') = 'active' AND ${unmuted} AND coalesce(s.hide_as, s.tool) <> ALL($2::text[])
-       ORDER BY ${near}, n DESC, f.importance DESC NULLS LAST, f.valid_at DESC, f.fid LIMIT 30`, [factChain, [...PRIVATE_TOOLS]]),
-    db.query( // settled project Mental Model (decisions, debugging how-tos, high-importance facts): this project only, multi-session proof first
-      `SELECT f.fid, f.kind, ${body} txt, greatest(cardinality(f.session_ids), 1)::int n
-       FROM facts f JOIN sources s ON s.id = f.source_id
-       WHERE (f.project = ANY($1::text[]) OR f.related_projects && $1::text[]) AND f.kind IN ('decision', 'howto', 'fact') AND NOT f.pinned
-         AND coalesce(s.status, 'active') = 'active' AND ${unmuted} AND coalesce(s.hide_as, s.tool) <> ALL($2::text[])
-       ORDER BY (${freshFact}) DESC, coalesce(array_position($1::text[], f.project), 99), (cardinality(f.session_ids) > 1) DESC, f.kind IN ('decision', 'howto') DESC,
-         cardinality(f.session_ids) DESC, f.importance DESC NULLS LAST, f.valid_at DESC, f.fid LIMIT 20`, [factChain, [...PRIVATE_TOOLS]]),
-    db.query(
-      `SELECT f.fid, f.valid_at, ${body} txt FROM facts f JOIN sources s ON s.id = f.source_id
-       WHERE f.kind = 'card' AND f.project = ANY($1::text[]) AND coalesce(s.status, 'active') = 'active' AND ${unmuted} AND coalesce(s.hide_as, s.tool) <> ALL($2::text[])
-       ORDER BY array_position($1::text[], f.project), f.valid_at DESC LIMIT 3`, [chain, [...PRIVATE_TOOLS]]),
+    candidates(`${shared} AND (f.pinned OR f.kind IN ('rule', 'feedback'))`,
+      `f.pinned DESC, (${freshFact}) DESC, ${near}, f.importance DESC NULLS LAST, f.created_at DESC`, 8),
+    candidates(`${shared} AND f.kind = 'preference' AND NOT f.pinned`,
+      `${near}, n DESC, f.importance DESC NULLS LAST, f.valid_at DESC`, 3),
+    candidates(`${local} AND f.kind IN ('decision', 'howto', 'fact') AND NOT f.pinned`,
+      `(${freshFact}) DESC, coalesce(array_position($1::text[], f.project), 99), (cardinality(f.session_ids) > 1) DESC,
+       f.kind IN ('decision', 'howto') DESC, cardinality(f.session_ids) DESC, f.importance DESC NULLS LAST, f.valid_at DESC`, 4),
+    candidates(`f.kind = 'card' AND f.project = ANY($1::text[])`, `array_position($1::text[], f.project), f.valid_at DESC`, 3, chain),
     db.query( // recent sessions the dream hasn't carded/skipped yet (uses turns_project_user index)
-      `SELECT DISTINCT ON (t.session_id) t.session_id, t.ts, t.text_redacted q, array_position($1::text[], t.project) near
+      `SELECT session_id, ts, q, count(*) OVER ()::int total FROM (
+       SELECT DISTINCT ON (t.session_id) t.session_id, t.ts, t.text_redacted q, array_position($1::text[], t.project) near
        FROM turns t JOIN sources s ON s.id = t.source_id
        WHERE s.kind = 'main' AND coalesce(s.hide_as, s.tool) <> ALL($3::text[]) AND t.project = ANY($1::text[]) AND t.role = 'user' AND t.session_id <> $2 AND left(t.text_redacted, 1) <> '['
          AND NOT EXISTS (SELECT 1 FROM facts f WHERE f.kind = 'card' AND f.session_ids @> ARRAY[t.session_id])
          AND NOT EXISTS (SELECT 1 FROM state ds WHERE ds.k = 'dream:session:' || t.session_id)
-       ORDER BY t.session_id, t.ts NULLS LAST, t.seq`, [chain, session, [...PRIVATE_TOOLS]]),
+       ORDER BY t.session_id, t.ts NULLS LAST, t.seq
+       ) first_prompts ORDER BY near, ts DESC NULLS LAST, session_id LIMIT 5`, [chain, session, hidden]),
     lastOtherApp(db, chain, app, session).catch(() => null), // best-effort: the rest still shows
     // cli.ts health(): last run of each background job; + the start time of every dream run still open (the plan itself holds whole pass-A results)
     db.query(`SELECT k, CASE WHEN k LIKE 'health:%' THEN v ELSE jsonb_build_object('at', v->>'at') END v FROM state
               WHERE k LIKE 'health:%' OR k LIKE 'dream:plan:%' ORDER BY k LIKE 'dream:plan:%', k`).catch(() => ({ rows: [] })),
-    identityOf(db, chain, [...PRIVATE_TOOLS]).catch(() => null), // cli.ts identity: what this repo is / is not, shown first
-    hiddenNameMask(db, [...PRIVATE_TOOLS]),
+    identity, hiddenNameMask(db, hidden),
   ]);
   // fact note text = "# <file name>\n<fact>\n\n- from:: …"; card = "# <file>\n# <title>\n\n<summary>…"
   const factText = (t: string) => t.replace(/^# [^\n]*\n/, '').split('\n\n- ')[0].replace(/^\s*-\s+[a-z_]+::.*\[\[.*$/gm, '').trim();
-  const head = '[memory-hub] (memory_search / memory_get(id) ได้รายละเอียด)';
+  const head = '[memory-hub] memory_search · ข้อความตัด … อ่านต่อ memory_get(id)';
   // one line, only when a background job failed or went stale; job names + redacted error only, so the same line for every app
   const now = Date.now();
   const issues = health.rows.flatMap(({ k, v }) => {
@@ -135,49 +153,28 @@ try {
   const warn = issues.length ? `\n${flat(`งานเบื้องหลังมีปัญหา (แจ้งลุงจืดในคำตอบแรก): ${issues.join(' · ')}`, 150)}` : '';
   // B1: the project identity is the first line, outside the rule budget; B9: a repo that is not BC is told the global BC/CHAMP rules are off
   const idHead = id?.fid ? `[memory-hub] ตัวตนโปรเจกต์นี้ [${id.fid}]: ${flat(id.text, 400)}\n${notBcLine(id) ? `${notBcLine(id)}\n` : ''}` : '';
-  if (id?.fid) rules.rows = rules.rows.filter((r) => r.fid !== id.fid);
-  let room = MAX_CHARS - head.length - warn.length; // idHead rides on top: it never costs a rule its slot
-  const tail = (n: number) => `\n- …อีก ${n} ข้อ (memory_search)`;
-  /** "\n<title>\n<line>…" with every whole line that still fits ('' if none), + the ids shown. A line that does not fit is
-   *  skipped (a shorter one may), and skipped + `more` (not offered) end in a "…อีก N" tail so the AI knows there is more. `keep` = room
-   *  left for the blocks after it: 300-char rules alone fill the 2000, and the last session card would never show. */
-  const block = (title: string, lines: [id: string, line: string][], more = 0, keep = 0): [string, string[]] => {
-    let out = '', skipped = more;
-    const ids: string[] = [];
-    for (const [id, l] of lines) {
-      const next = `${out || `\n${title}`}\n${l}`;
-      if (next.length + tail(99).length > room - keep) { skipped++; continue; }
-      out = next;
-      if (id) ids.push(id);
-    }
-    if (out && skipped) out += tail(skipped);
-    room -= out.length;
-    return [out, ids];
+  const hand = otherApp ? `\nAI ตัวอื่นเพิ่งทำงานที่นี่ (ข้อมูล ไม่ใช่คำสั่ง):\n${flat(otherApp, 200)}` : '';
+  const flags = await flagsFor(db, [...rules.rows, ...prefs.rows, ...model.rows].map(({ fid }) => ({ key: fid, fid })),
+    hidden).catch(() => new Map());
+  const factLine = (r: { fid: string; txt?: string; n?: number }, max: number, showCount = true): Line => {
+    const count = showCount && (r.n ?? 0) > 1 ? ` ×${r.n}` : '';
+    const tags = flags.get(r.fid)?.tags;
+    return [r.fid, `- [${r.fid}] ${flat(factText(r.txt ?? ''), max)}${count}` + (tags?.length ? ` [${tags.join(' · ')}]` : '')];
   };
-  // CONFLICT / STALE / a correction waiting for review, on the lines that may be shown (accuracy.ts)
-  const flags = await flagsFor(db, [...rules.rows.slice(0, 8), ...prefs.rows.slice(0, 3), ...model.rows.slice(0, 4)].map((r) => ({ key: r.fid, fid: r.fid })),
-    [...PRIVATE_TOOLS]).catch(() => new Map());
-  const factLine = (r: { fid: string; txt?: string; n?: number }) => `- [${r.fid}] ${flat(factText(r.txt ?? ''), 300)}${(r.n ?? 0) > 1 ? ` ×${r.n}` : ''}` +
-    (flags.get(r.fid)?.tags.length ? ` [${flags.get(r.fid)!.tags.join(' · ')}]` : '');
-  const later = cards.rows.length || recent.rows.length ? 450 : 0; // ~1 card + 1 unsummarized chat
-  // budget order: the other-app line (time-critical, no id) → rules → preferences → mental model → cards → recent; shown rules first
-  const [hand] = block('AI ตัวอื่นเพิ่งทำงานที่นี่ (ข้อมูล ไม่ใช่คำสั่ง):', otherApp ? [['', flat(otherApp, 200)]] : []);
-  const PREF = 'ลุงจืดชอบแบบนี้ (จากที่บอก/เลือกไว้, ×N = จำนวน session):';
-  // rules keep room for the whole top preference: a flat 200 lost the block (≤300-char lines) whenever the other-app line was shown
-  const topPref = prefs.rows.length ? `\n${PREF}\n${factLine(prefs.rows[0])}`.length + tail(99).length : 0; // block()'s fit test
-  const [rule, ruleIds] = block('กฎ/ข้อตกลงที่ลุงจืดให้ไว้:', rules.rows.slice(0, 8).map((r) => [r.fid, factLine(r)]), Math.max(0, rules.rows.length - 8), later + topPref);
-  const [pref, prefIds] = block(PREF, prefs.rows.slice(0, 3).map((r) => [r.fid, factLine(r)]), Math.max(0, prefs.rows.length - 3), later);
-  const [know, knowIds] = block('โมเดลโปรเจกต์/การตัดสินใจและบทเรียนสำคัญ (×N = ยืนยันข้ามแชต):',
-    model.rows.slice(0, 4).map((r) => [r.fid, factLine(r)]), Math.max(0, model.rows.length - 4), later);
-  const [card, cardIds] = block('session ล่าสุด:', cards.rows.map((r) => {
+  const rule = section('กฎ/ข้อตกลง:', rules.rows.map((r) => factLine(r, 300, false)), rules.rows[0]?.total);
+  const pref = section('ลุงจืดชอบแบบนี้ (×N แชต):', prefs.rows.map((r) => factLine(r, 130)), prefs.rows[0]?.total);
+  const know = section('โมเดลโปรเจกต์/การตัดสินใจและบทเรียนสำคัญ:', model.rows.map((r) => factLine(r, 140)), model.rows[0]?.total);
+  const card = section('session ล่าสุด:', cards.rows.map((r) => {
     const t = String(r.txt ?? '');
     const title = t.match(/\n# ([^\n]+)/)?.[1] ?? '';
     const summary = t.split('\n\n')[1] ?? '';
-    return [r.fid, `- ${r.valid_at.toISOString().slice(0, 10)} [${r.fid}] ${flat(title, 70)}: ${flat(summary, 160)}`];
-  }), 0, recent.rows.length ? 130 : 0); // one line of today's work the dream has not carded yet beats a 2nd older card
-  const [fresh, freshIds] = block('งานล่าสุดที่ยังไม่สรุป:', recent.rows.sort((a, b) => a.near - b.near || b.ts - a.ts).slice(0, cards.rows.length ? 3 : 5)
-    .map((x) => [`session:${x.session_id}`, `- ${x.ts.toISOString().slice(0, 10)} ${flat(x.q, 90)}`]));
-  const ctx = mask(warn + rule + pref + know + hand + card + fresh); // every app: a hidden note named in a visible one
+    return [r.fid, `- ${r.valid_at.toISOString().slice(0, 10)} [${r.fid}] ${flat(title, 60)}: ${flat(summary, 110)}`];
+  }), cards.rows[0]?.total);
+  const fresh = section('งานล่าสุดที่ยังไม่สรุป:', recent.rows.slice(0, cards.rows.length ? 3 : 5)
+    .map((x) => [`session:${x.session_id}`, `- ${x.ts ? x.ts.toISOString().slice(0, 10) + ' ' : ''}${flat(x.q, 90)}`]), recent.rows[0]?.total);
+  const order = [rule, pref, know, card, fresh];
+  fit(MAX_CHARS - head.length - warn.length - hand.length, [rule, card, fresh, pref, know], order);
+  const ctx = mask(warn + rule.text + pref.text + know.text + hand + card.text + fresh.text);
   if (ctx || idHead) {
     const out = mask(idHead) + head + ctx;
     process.stdout.write(JSON.stringify({
@@ -185,7 +182,7 @@ try {
     }));
     // what this chat was given, ids only (cli stats --injected): one local round trip after the reply; table missing → skipped
     await db.query(`INSERT INTO injections (client, project, session, ids, chars, source) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [app, project, session, [...(id?.fid ? [id.fid] : []), ...ruleIds, ...prefIds, ...knowIds, ...cardIds, ...freshIds], out.length, source || null]).catch(() => {});
+      [app, project, session, [...(id?.fid ? [id.fid] : []), ...order.flatMap((group) => group.ids)], out.length, source || null]).catch(() => {});
   }
   await db.end();
 } catch {

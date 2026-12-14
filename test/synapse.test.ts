@@ -133,6 +133,11 @@ test('associate: fan-normalised 2-hop spread, kinds, via fact id; scaffolding ne
   assert.ok(Math.abs(r[0].act - 1 / 2.6) < 1e-6 && Math.abs(r[3].act - (0.5 * (0.8 / 2.6) * 0.3) / 1.6) < 1e-6, JSON.stringify(r.map((x) => x.act)));
   assert.deepEqual(names(await associate(db, seed, { hide: HIDE, graph })), ['n1', 'm1'], 'default θ 0.15, limit 2');
   assert.deepEqual(names(await associate(db, seed, { hide: HIDE, graph, exclude: [S.n1.chunk] })), ['m1', 's1'], 'shown sources never come out');
+  const projectFilter = { canonical: 'd:/p', family: ['d:/p'], sharedPeers: [], substr: 'p', isGlobal: false, vaultOnly: false };
+  const scoped = await associate(db, seed, { hide: HIDE, graph, theta: 0, limit: 10,
+    filters: { project: 'legacy-name', projectFilter } });
+  assert.deepEqual(names(scoped), ['m1', 's1', 'm2']);
+  assert.ok(scoped.every((h) => h.chunk.in_project_family));
   // the same filters as search: an own-app chunk of this project since server start is hidden (m1, s1 are claude in d:/p)
   const own = { since: new Date(T - H), tool: 'claude', project: 'd:/p' };
   assert.deepEqual(names(await associate(db, seed, { hide: HIDE, graph, theta: 0, filters: { own } })), ['n1', 'm2']);

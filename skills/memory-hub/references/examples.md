@@ -6,7 +6,7 @@ Names, ids and content below are made up. Call syntax is generic; use your app's
 User: "ครั้งก่อนเราตัดสินใจใช้ queue ตัวไหนใน proj-a"
 ```
 memory_search {"query": "proj-a message queue choice decision", "project": "proj-a", "limit": 4}
-→ [F1a2b3c4d] 2026-09-14 23d proj-a | decision cur | src codex:1a2b3c4d#12 2026-09-14 | used 3x, last 5d
+→ [F1a2b3c4d] 2026-09-14 proj-a | ✓ใช้ได้ decision | src codex:1a2b3c4d#12 2026-09-14
   <passage that states the choice and why>
 ```
 Answer from the snippet and cite `[F1a2b3c4d]`, the src tag and the date. No memory_get.
@@ -33,10 +33,10 @@ User (today 2026-10-07): "เดือนที่แล้วทำอะไร
 memory_search {"query": "proj-a work done sessions summary", "project": "proj-a",
                "since": "2026-09-01", "until": "2026-09-30", "detail": "brief", "limit": 8}
 → brief: ≈t = est. tokens of memory_get(id); ...
-  [0a1b2c3d4e5f6a7b] 2026-09-22 proj-a card src claude:9f8e7d6c#3 ≈420t: <gist>
+  [0a1b2c3d4e5f6a7b] 2026-09-22 proj-a บันทึก card src claude:9f8e7d6c#3 ≈420t: <gist>
   ... (one line per hit)
 ```
-Summarise from the lines. If the user asks to expand one item: `memory_get {"id": "0a1b2c3d4e5f6a7b", "max_chars": 2500}`.
+Summarise from the lines. If the user asks to expand one item: `memory_get {"id": "0a1b2c3d4e5f6a7b", "view": "chunk"}`.
 Why: no get is expected, and brief costs ≈0.4× of full at the same limit; since/until is a hard filter, "เดือนที่แล้ว" in the query would only nudge. With since/until there is no ไม่รู้ header, so judge relevance yourself.
 
 ## 5. Timeline follow-up
@@ -57,7 +57,7 @@ User: "ที่จำไว้ว่า proj-a ใช้ port 8080 ผิดน
 If the old fid is already visible (session-start block or an earlier result), skip the search.
 ```
 memory_search {"query": "proj-a API server port", "project": "proj-a", "limit": 3}
-→ [F1a2b3c4d] ... proj-a | fact cur | ... port 8080 ...
+→ [F1a2b3c4d] ... proj-a | ✓ใช้ได้ fact | ... port 8080 ...
 memory_save {"content": "proj-a API server listens on port 9090 (was 8080).", "kind": "fact",
              "replaces": ["F1a2b3c4d"], "user_quote": "ที่จำไว้ว่า proj-a ใช้ port 8080 ผิดนะ ตอนนี้ใช้ 9090"}
 → saved: <path> (searchable in new sessions)

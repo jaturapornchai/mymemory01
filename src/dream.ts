@@ -121,12 +121,13 @@ export const deepseekRunner = (model = process.env.MEMHUB_DEEPSEEK_MODEL ?? 'dee
 
 /**
  * Ollama Cloud, the default dream brain (ลุงจืด 2026-10-29 "ใช้ ollama cloud เป็นสมอง ตอน dream"): native /api/chat with DeepSeek's
- * prompt. kimi-k3 won a blind opus judging of 3 real nightly batches (2026-10-29): pass A 7.83 vs 6.67 for deepseek-v4.1-flash, half
- * the important facts missed, every fact has its project; pass B 9 of 12 disputed ops right vs 7. Cost ~15x flash (~$24 vs ~$1.6 a
- * month) and ~200 s a batch; ลุงจืด chose it. Its `format` schema is ignored (probe 2026-10-29: asked for facts, got rules), so the
- * schema rides in the prompt as for DeepSeek.
+ * prompt. deepseek-v4.1-flash is the default (ลุงจืด 2026-11-26 "เปลี่ยน kimi k3 ป็น deepseek ทั้งหมด"): the family the pass A
+ * checklist was tuned on, ~15x cheaper than kimi-k3 (~$1.6 vs ~$24 a month). kimi-k3 scored higher in a blind opus judging of 3
+ * real nightly batches (2026-10-29: pass A 7.83 vs 6.67, pass B 9 of 12 disputed ops right vs 7) and stays one setting away
+ * (MEMHUB_OLLAMA_MODEL). Ollama Cloud ignores the `format` schema (probe 2026-10-29: asked for facts, got rules), so the schema
+ * rides in the prompt as for DeepSeek.
  */
-export const ollamaRunner = (model = process.env.MEMHUB_OLLAMA_MODEL ?? 'kimi-k3', log = console.log, retryMs = 1000): Llm => async (req) => {
+export const ollamaRunner = (model = process.env.MEMHUB_OLLAMA_MODEL ?? 'deepseek-v4.1-flash', log = console.log, retryMs = 1000): Llm => async (req) => {
   const key = process.env.MEMHUB_OLLAMA_KEY;
   if (!key) throw new Error('MEMHUB_OLLAMA_KEY is not set (.env)');
   if (process.env.MEMHUB_ANTHROPIC_ONLY === '1') throw new Error('refusing ollama: MEMHUB_ANTHROPIC_ONLY=1');

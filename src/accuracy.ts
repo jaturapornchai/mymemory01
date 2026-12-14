@@ -17,6 +17,18 @@ type Row = Record<string, any>;
 /** fact note text (DB first turn) → its claim: no '# title' line, no '- from:: [[…]]' link lines. */
 export const claim = (t: string) => String(t ?? '').replace(/^# [^\n]*\n/, '').split('\n\n- ')[0];
 export const ACTIVE = `coalesce(s.status, 'active') = 'active'`;
+/** Immediately before the exclusive cutoff: a replacement at midnight belongs to the next Bangkok day. */
+export function factAt(f: string, s: string, cutoff: string): string {
+  return `(${f}.valid_at < ${cutoff}::timestamptz
+    AND (${f}.invalid_at IS NULL OR ${f}.invalid_at >= ${cutoff})
+    AND (${f}.expired_at IS NULL OR ${f}.expired_at >= ${cutoff})
+    AND (${s}.status IS DISTINCT FROM 'superseded' OR ${f}.invalid_at IS NOT NULL OR ${f}.expired_at IS NOT NULL)
+    AND (${s}.status IS DISTINCT FROM 'pending' OR ${f}.created_at < ${cutoff}))`;
+}
+export function activeAt(f: string, s: string, cutoff: string): string {
+  return `(CASE WHEN ${cutoff}::timestamptz IS NULL THEN coalesce(${s}.status, 'active') = 'active'
+    ELSE coalesce(${s}.status, 'active') IN ('active', 'superseded') AND ${factAt(f, s, cutoff)} END)`;
+}
 export const VISIBLE = (p: string) => `coalesce(s.hide_as, s.tool) <> ALL(${p}::text[]) AND NOT EXISTS (SELECT 1 FROM sources h WHERE h.session_id = ANY(f.session_ids) AND coalesce(h.hide_as, h.tool) = ANY(${p}::text[]))`;
 const TEXT = `(SELECT t.text_redacted FROM turns t WHERE t.source_id = s.id ORDER BY t.seq LIMIT 1)`;
 
@@ -424,19 +436,23 @@ export function notBcLine(id: Identity | null): string {
 export type Item = { key: string; fid?: string | null; turn?: string | null; project?: string | null; ts?: Date | null; text?: string };
 export type Flags = { tags: string[]; lines: string[] };
 
-export async function flagsFor(db: pg.Pool, items: Item[], hide: string[]): Promise<Map<string, Flags>> {
+export async function flagsFor(db: pg.Pool, items: Item[], hide: string[], asOf: string | null = null): Promise<Map<string, Flags>> {
   const out = new Map<string, Flags>();
   if (!items.length) return out;
   const fids = [...new Set(items.map((i) => i.fid).filter(Boolean) as string[])];
   const projects = [...new Set(items.map((i) => i.project).filter(Boolean) as string[])];
-  const keys = [...fids.flatMap((f) => [`conflict:${f}`, `stale:${f}`]), ...items.filter((i) => i.turn).map((i) => `note:${i.turn}`), ...projects.map((p) => `identity:${p}`)];
+  // File checks and free-form annotations have no historical timestamps.
+  const keys = [...fids.map((f) => `conflict:${f}`), ...projects.map((p) => `identity:${p}`)];
+  if (!asOf) keys.push(...fids.map((f) => `stale:${f}`), ...items.filter((i) => i.turn).map((i) => `note:${i.turn}`));
+  if (!keys.length) return out;
   const [st, fix] = await Promise.all([db.query(`SELECT k, v FROM state WHERE k = ANY($1)`, [keys]),
-    db.query(`SELECT f.review_target t, f.fid FROM facts f JOIN sources s ON s.id = f.source_id
-      WHERE s.status = 'pending' AND f.review_target = ANY($1) AND ${VISIBLE('$2')} ORDER BY f.fid`, [fids, hide])]);
+    fids.length ? db.query(`SELECT f.review_target t, f.fid FROM facts f JOIN sources s ON s.id = f.source_id
+      WHERE s.status = 'pending' AND f.review_target = ANY($1) AND ${VISIBLE('$2')}
+        AND ($3::timestamptz IS NULL OR ${factAt('f', 's', '$3')}) ORDER BY f.fid`, [fids, hide, asOf]) : { rows: [] }]);
   const state = new Map(st.rows.map((r) => [r.k as string, r.v]));
   const partners = [...new Set(fids.flatMap((f) => state.get(`conflict:${f}`)?.with ?? []))] as string[];
   const ptxt = new Map(partners.length ? (await db.query(`SELECT f.fid, f.valid_at, ${TEXT} txt FROM facts f JOIN sources s ON s.id = f.source_id
-    WHERE f.fid = ANY($1) AND ${ACTIVE} AND ${VISIBLE('$2')}`, [[...partners, ...fids], hide])).rows
+    WHERE f.fid = ANY($1) AND ${activeAt('f', 's', '$3')} AND ${VISIBLE('$2')}`, [[...partners, ...fids], hide, asOf])).rows
     .map((r) => [r.fid as string, { txt: claim(r.txt).replace(/\s+/g, ' ').trim(), at: r.valid_at as Date }]) : []);
   for (const i of items) {
     const f: Flags = { tags: [], lines: [] }, c = i.fid ? state.get(`conflict:${i.fid}`) : null;
@@ -454,8 +470,11 @@ export async function flagsFor(db: pg.Pool, items: Item[], hide: string[]): Prom
     if (p.length) f.tags.push(`มีฉบับแก้รออนุมัติ ${p.join(' ')}`);
     const note = i.turn ? state.get(`note:${i.turn}`) : null;
     if (note) f.lines.push(`หมายเหตุ: ${note.text}`);
-    for (const a of (i.project ? state.get(`identity:${i.project}`)?.aliases ?? [] : []) as Alias[])
-      if (i.ts && new Date(i.ts) < new Date(a.since) && aliasRe(a).test(i.text ?? '') && !note?.text.includes(aliasNote(a))) f.lines.push(`หมายเหตุ: ${aliasNote(a)}`);
+    for (const a of (i.project ? state.get(`identity:${i.project}`)?.aliases ?? [] : []) as Alias[]) {
+      const since = Date.parse(`${a.since}T00:00:00+07:00`);
+      if (asOf && since >= Date.parse(asOf)) continue;
+      if (i.ts && +new Date(i.ts) < since && aliasRe(a).test(i.text ?? '') && !note?.text.includes(aliasNote(a))) f.lines.push(`หมายเหตุ: ${aliasNote(a)}`);
+    }
     if (f.tags.length || f.lines.length) out.set(i.key, f);
   }
   return out;

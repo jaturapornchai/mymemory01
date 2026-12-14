@@ -21,7 +21,7 @@ export function hitType(factKind: string | null, tool: string | null, srcKind: s
 /** MCP calls logged after `after`, oldest first. One call = one access_log INSERT = one now(), a row per returned chunk. */
 export async function liveCalls(db: pg.Pool, after: Date, nodeOf: (sourceId: string) => string | null): Promise<LiveCall[]> {
   const rows = (await db.query(`
-    SELECT a.ts, a.kind, a.client, a.project, a.query, a.ms, s.id::text sid, s.tool, s.kind src_kind, f.kind fact_kind
+    SELECT a.ts, a.kind, a.client, a.project, a.query, a.ms, a.chunk_id, s.id::text sid, s.tool, s.kind src_kind, f.kind fact_kind
     FROM access_log a LEFT JOIN turns u ON u.uuid = a.turn_uuid LEFT JOIN sources s ON s.id = u.source_id
     LEFT JOIN LATERAL (SELECT kind FROM facts WHERE source_id = s.id LIMIT 1) f ON true
     WHERE a.ts > $1 ORDER BY a.ts, a.rank NULLS LAST LIMIT 2000`, [after])).rows;
@@ -30,6 +30,7 @@ export async function liveCalls(db: pg.Pool, after: Date, nodeOf: (sourceId: str
     const key = `${+r.ts}|${r.kind}`;
     let c = calls.get(key);
     if (!c) calls.set(key, (c = { t: +r.ts, kind: r.kind, client: r.client, project: r.project, query: r.query, ms: r.ms, hits: [] }));
+    if (r.chunk_id === null) continue; // timing for an empty search, no node to light
     const type = hitType(r.fact_kind, r.tool, r.src_kind);
     c.hits.push({ type, node: type === 'private' || !r.sid ? null : nodeOf(r.sid) });
   }

@@ -407,6 +407,9 @@ try {
     let busy = false;
     const asked: number[] = [];
     const port = Number(args[args.indexOf('--port') + 1]) || (share ? 5443 : 5442);
+    const hostIdx = args.indexOf('--host');
+    const bindHost = (hostIdx >= 0 && args[hostIdx + 1]) ? args[hostIdx + 1] : '127.0.0.1';
+    const allowedHosts = new Set(['127.0.0.1', 'localhost', bindHost]);
     // share: every string a friend gets is scrubbed again on the way out (import redacts secrets, but bank/ID/card/OTP only for
     // Google sources, and older rows by older rules). ponytail: ~200 ms per graph.json; cache the scrubbed graph if friends pile up
     const { redact, redactPersonal } = await import('./redact.ts');
@@ -436,7 +439,8 @@ try {
     createServer(async (req, res) => {
       try {
         // DNS rebinding: a page whose name resolves to 127.0.0.1 is same-origin to it and could read every route
-        if (!/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host ?? '')) { res.writeHead(403); return res.end(); }
+        const hm = /^([^:]+):\d+$/.exec(req.headers.host ?? '');
+        if (!hm || !allowedHosts.has(hm[1])) { res.writeHead(403); return res.end(); }
         const url = URL.parse(req.url ?? '/', 'http://x');
         if (!url) { res.writeHead(400); return res.end(); }
         if (share && !open) {
@@ -482,8 +486,8 @@ try {
         res.writeHead(p ? 200 : 404, { 'content-type': TYPES[extname(p || nf)] ?? 'application/octet-stream' });
         res.end(p ? readFileSync(p) : existsSync(nf) ? readFileSync(nf) : 'not found');
       } catch (e) { res.writeHead(500); res.end(share ? 'error' : (e as Error).message); }
-    }).listen(port, '127.0.0.1', async () => {
-      console.log(`brain (local, real labels): http://127.0.0.1:${port}`);
+    }).listen(port, bindHost, async () => {
+      console.log(`brain (local, real labels): http://${bindHost}:${port}`);
       if (!share || open) return;
       const link = (base: string) => console.log(`share ${hours} ชม. (Ctrl+C ปิดก่อนได้): ${base}/?k=${token}`);
       const { spawn } = await import('node:child_process');
@@ -557,7 +561,12 @@ try {
       const r = await db.query(
         `SELECT tool, CASE WHEN grouping(client) = 1 THEN 'all' ELSE coalesce(client, '?') END client, count(*)::int calls,
                 round(percentile_cont(0.5) WITHIN GROUP (ORDER BY ms))::int p50, round(percentile_cont(0.95) WITHIN GROUP (ORDER BY ms))::int p95,
-                round(100.0 * count(*) FILTER (WHERE NOT semantic) / nullif(count(semantic), 0), 1) keyword_only_pct
+                round(100.0 * count(*) FILTER (WHERE NOT semantic) / nullif(count(semantic), 0), 1) keyword_only_pct,
+                count(*) FILTER (WHERE chunk_id IS NULL)::int zero_hits,
+                count(*) FILTER (WHERE fallback_reason = 'busy_timeout')::int busy_timeout,
+                count(*) FILTER (WHERE fallback_reason = 'cold_timeout')::int cold_timeout,
+                count(*) FILTER (WHERE fallback_reason = 'unavailable')::int unavailable,
+                count(*) FILTER (WHERE fallback_reason = 'embed_error')::int embed_error
          FROM access_log WHERE rank = 1 AND ms IS NOT NULL AND ts > now() - make_interval(days => $1)
          GROUP BY GROUPING SETS ((tool), (tool, client)) ORDER BY tool, grouping(client) DESC, calls DESC`, [days]);
       console.log(`last ${days} day${days > 1 ? 's' : ''}:`);

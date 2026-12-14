@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+let embedCalls = 0;
 const fake = { resident: true, delay: 0, fail: false, aborted: 0 };
 const server = createServer((req, res: ServerResponse) => {
   if (req.url === '/api/ps') return res.end(JSON.stringify({ models: fake.resident ? [{ name: 'bge-m3:latest' }] : [] }));
+  embedCalls++;
   req.resume();
   res.on('close', () => { if (!res.writableFinished) fake.aborted++; });
   setTimeout(() => {
@@ -20,7 +22,12 @@ process.env.OLLAMA_URL = `http://127.0.0.1:${(server.address() as AddressInfo).p
 process.env.MEMHUB_EMBED_MODEL = 'bge-m3';
 const { embedQuery, ensureOllama } = await import('../src/embed.ts');
 after(() => { server.closeAllConnections(); server.close(); });
-const timed = async (waitMs: number) => { const t0 = performance.now(); const v = await embedQuery('q', waitMs); return { v, ms: performance.now() - t0 }; };
+const timed = async (waitMs: number) => {
+  const t0 = performance.now();
+  let reason: string | undefined;
+  const v = await embedQuery('q', waitMs, false, (r) => { reason = r; });
+  return { v, reason, ms: performance.now() - t0 };
+};
 
 test('warm model → the vector', async () => {
   Object.assign(fake, { resident: true, delay: 5, fail: false });
@@ -29,8 +36,9 @@ test('warm model → the vector', async () => {
 
 test('busy GPU (model resident, slow reply) → keyword-only at waitMs, and the request is aborted', async () => {
   Object.assign(fake, { resident: true, delay: 600, fail: false, aborted: 0 });
-  const { v, ms } = await timed(100);
+  const { v, reason, ms } = await timed(100);
   assert.equal(v, null);
+  assert.equal(reason, 'busy_timeout');
   assert.ok(ms < 500, `waited ${ms} ms`);
   await new Promise((r) => setTimeout(r, 800));
   assert.equal(fake.aborted, 1);
@@ -49,6 +57,19 @@ test('embedder error → keyword-only right away', async () => {
   const { v, ms } = await timed(300);
   assert.equal(v, null);
   assert.ok(ms < 250, `took ${ms} ms`);
+});
+
+test('identical concurrent cached queries share one embed and retry after an error', async () => {
+  Object.assign(fake, { resident: true, delay: 10, fail: true });
+  const before = embedCalls;
+  const reasons: string[] = [];
+  const query = () => embedQuery('concurrent', 500, true, (reason) => reasons.push(reason));
+  assert.deepEqual(await Promise.all([query(), query()]), [null, null]);
+  assert.equal(embedCalls - before, 1);
+  assert.deepEqual(reasons, ['embed_error', 'embed_error']);
+  fake.fail = false;
+  assert.deepEqual(await Promise.all([query(), query()]), [[0.5, 0.25], [0.5, 0.25]]);
+  assert.equal(embedCalls - before, 2);
 });
 
 test('ensureOllama starts offline daemon once and waits for /api/ps', async () => {

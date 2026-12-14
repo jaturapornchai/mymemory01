@@ -20,7 +20,7 @@ const { writeNote, md5, MEMORY_VAULT } = await import('../src/notes.ts');
 const { indexVault } = await import('../src/obsidian.ts');
 const { hitLine, search, snippet } = await import('../src/search.ts');
 const { timeline, getTokens, tokens, TIMELINE_MAX } = await import('../src/timeline.ts');
-const { briefText, hitText, searchText, BRIEF_LINE } = await import('../src/mcp.ts');
+const { briefText, compactText, hitText, searchText, BRIEF_LINE } = await import('../src/mcp.ts');
 
 const db = connect('rw');
 const guard = async () => assert.equal((await db.query('SELECT current_schema() s')).rows[0].s, SCHEMA, 'scratch schema missing: refusing to write to public');
@@ -158,6 +158,34 @@ test('full mode is byte-for-byte what it was before brief mode (golden hash of s
     const outs = [searchText(HITS, 'goldenport 7100', true), searchText(HITS.slice(0, 2), 'goldenport', false), searchText([], 'x', true)];
     assert.equal(createHash('sha256').update(outs.join('\0')).digest('hex'), '10861a2e8d8668f1eff30c902f781820d81dafe26fdcd99925577e06f342acca', outs[0]);
   } finally { mock.timers.reset(); }
+});
+
+test('compact search keeps the first answer, source, flags and expandable ids while trimming secondary passages', () => {
+  const hits = HITS.map((h, i) => i === 1 ? { ...h, flags: ['STALE'], notes: ['⚠ ขัดกับ [F0000000a]'] } : h);
+  const origins = new Map([[hits[1].id, { tag: 'codex/sub:abcdefgh#3', ai: true }]]);
+  const full = searchText(hits, 'goldenport', true, origins);
+  const compact = compactText(hits, 'goldenport', true, origins);
+  const ids = (s: string) => [...s.matchAll(/^\[([^\]]+)\]/gm)].map((m) => m[1]);
+  assert.deepEqual(ids(compact), ids(full));
+  assert.equal(compact.split('\n\n')[0].split('\n').slice(1).join('\n'), full.split('\n\n')[0].split('\n').slice(1).join('\n'));
+  for (const s of ['↳ source chat [bbbbbbbbbbbbbbb2]', 'OLD -> [F0000000c]', 'PENDING-REVIEW vs [F0000000a]',
+    'STALE', '⚠ ขัดกับ [F0000000a]', 'src codex/sub:abcdefgh#3 AI-only', 'superseded by [F0000000c]', 'ห้ามใช้ 7200']) assert.ok(compact.includes(s), s);
+  assert.ok(compact.length < full.length);
+  assert.equal(compactText([], 'x', false), searchText([], 'x', false));
+  const cmd = '[shell] check goldenport ' + 'param '.repeat(42) + 'lastArg';
+  const many = Array.from({ length: 6 }, (_, i) => ({ ...hits[1], id: String(i).repeat(16),
+    text: 'A: ' + 'other '.repeat(85) + '\n' + cmd + '\nU: next' }));
+  assert.ok(compactText(many, 'goldenport', true).split('\n\n').every((h) => h.includes(cmd)));
+  const long = many.map((h) => ({ ...h, text: 'goldenport ' + 'other '.repeat(140) }));
+  const bodies = (s: string) => s.split('\n\n').map((row) => row.split('\n')[1]);
+  const result = bodies(compactText(long, 'goldenport', true));
+  assert.deepEqual(result.slice(0, 2), bodies(searchText(long, 'goldenport', true)).slice(0, 2));
+  assert.ok(result.slice(2).every((s) => s.length <= 142));
+  long[3].text = 'goldenport ' + 'more '.repeat(42) + 'portfallback ' + 'other '.repeat(48);
+  long[4].text = 'goldenport config deploy account region ' + 'data '.repeat(39) + 'deployhint ' + 'repeat '.repeat(50);
+  const mixed = bodies(compactText(long, 'goldenport config deploy account region portfallback', true));
+  assert.match(mixed[3], /portfallback/);
+  assert.match(mixed[4], /deployhint/);
 });
 
 test('brief: one line per hit ≤ BRIEF_LINE, same ids/order as full, warnings + ↳ id + ≈tokens kept', async () => {

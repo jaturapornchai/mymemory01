@@ -7,7 +7,7 @@ export const FLY_MS = 1500;
 export const FLY_EVERY_MS = 4000;
 export const USER_PAUSE_MS = 20000;
 /** Overview distance in units of R (× `fit`: portrait, HUD band): first framing, intro, follow flights, scrub-back pull-out. */
-const FRAME_D = 2.2;
+const FRAME_D = 2.82;
 /** Overview vs the HUD: fit ≥ BAND_FIT / (share of the height between the stat strip and the timeline). */
 const BAND_FIT = 0.72;
 
@@ -61,6 +61,7 @@ export class CameraRig {
   private top = 0;
   private bottom = 0;
   private right = 0;
+  private left = 0;
   private sized = false;
   private inset = false;
   /** view offset in CSS px: eases toward offTo (the free band's centre; x: left of the side panel) */
@@ -98,7 +99,7 @@ export class CameraRig {
    */
   private get fit(): number {
     const band = Math.max(0.25, (this.h - this.top - this.bottom) / this.h);
-    const wide = Math.max(0.25, (this.w - this.right) / this.w);
+    const wide = Math.max(0.25, (this.w - this.right - this.left) / this.w);
     return Math.max(1, Math.min(1.7, Math.max(0.75 / (this.camera.aspect * wide), BAND_FIT / band)));
   }
   private get overviewD(): number {
@@ -115,15 +116,15 @@ export class CameraRig {
   }
 
   /**
-   * CSS px of the canvas covered at the top (header + stat strip), bottom (timeline; a phone's details sheet) and right
-   * (the side panel, tablet and up): the projection centre moves to the middle of the free area (eased in update()),
+   * CSS px of the canvas covered by the header, timeline, and any side panels, including the
+   * desktop legend on the left: the projection centre moves to the middle of the free area (eased in update()),
    * and the overview fits it.
    */
-  setInsets(top: number, bottom: number, right: number): void {
+  setInsets(top: number, bottom: number, right: number, left: number): void {
     const prev = this.fit;
     const first = !this.inset;
-    [this.top, this.bottom, this.right, this.inset] = [top, bottom, right, true];
-    [this.offTo, this.offXTo] = [(bottom - top) / 2, right / 2];
+    [this.top, this.bottom, this.right, this.left, this.inset] = [top, bottom, right, left, true];
+    [this.offTo, this.offXTo] = [(bottom - top) / 2, (right - left) / 2];
     if (first || this.reduced) [this.offY, this.offX] = [this.offTo, this.offXTo]; // first layout (or a remount on the same view): no slide
     this.reframe(prev, first);
   }
@@ -161,7 +162,7 @@ export class CameraRig {
     this.framed = true;
     this.setBounds(R);
     this.controls.target.copy(center);
-    this.camera.position.copy(center).addScaledVector(this.dir.set(0, 0.25, 1).normalize(), this.overviewD);
+    this.camera.position.copy(center).addScaledVector(this.dir.set(-1, 0.28, 0.48).normalize(), this.overviewD);
     this.controls.update();
   }
 
@@ -294,7 +295,7 @@ export class CameraRig {
       this.applyOffset();
       moving = true;
     }
-    this.controls.autoRotateSpeed = this.intro ? 2 : 0.4; // idle ≈ 0.04 rad/s with update(dt); intro ≈ 70° over the replay
+    this.controls.autoRotateSpeed = this.intro ? -2.3 : 0.48; // sweep past the clusters and return in a slow orbit
     this.controls.autoRotate = (this.follow || !!this.intro) && !this.reduced && !this.fixed && !this.tween && Date.now() > this.pausedUntil;
     return this.controls.update(dt) || moving || this.controls.autoRotate;
   }

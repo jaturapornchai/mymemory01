@@ -44,7 +44,7 @@ export function ViewTools(props: { follow: boolean; followPaused: boolean; onFol
         สมอง
       </button>
       {props.onAsk && (
-        <button type="button" className="btn" aria-haspopup="dialog" onClick={props.onAsk} title="ถามความจำจริง แล้วดูทีละขั้นว่าค้นอย่างไร เจออะไร ส่งอะไรให้ AI">
+        <button type="button" className="btn btn--ask" aria-haspopup="dialog" onClick={props.onAsk} title="ถามความจำจริง แล้วดูทีละขั้นว่าค้นอย่างไร เจออะไร ส่งอะไรให้ AI">
           ทดสอบถาม
         </button>
       )}
@@ -99,8 +99,9 @@ export const Header = memo(function Header(props: {
   return (
     <header className="hud-header">
       <div className="brand">
-        <h1 className="brand__title">memory-hub</h1>
-        <p className="brand__sub">สมองความจำระยะยาวที่ AI หลายตัวใช้ร่วมกัน{props.mode === 'public' && ' · สาธารณะ ปกปิดชื่อ'}</p>
+        <Glyph type="project" size={34} />
+        <h1 className="brand__title">Memory <span>Hub</span></h1>
+        <p className="brand__sub">แผนที่ความจำ AI แบบ 3 มิติ{props.mode === 'public' && ' · ปกปิดชื่อ'}</p>
       </div>
       <div className="hud-header__tools">
         <span className="pill" data-state={state} data-ring={props.ring || undefined} role="status">
@@ -148,19 +149,21 @@ export const StatStrip = memo(function StatStrip({ stats, instant, children }: {
   const recalls = useCountUp(stats.recalls7d ?? 0, instant);
   return (
     <section className="strip panel" aria-label="สถิติความจำและสัญลักษณ์">
+      <div className="strip__total">
+        <span>ชิ้นความจำทั้งหมด</span>
+        <strong>{fmtInt(chunks)}</strong>
+      </div>
       <dl className="strip__cells">
         {NODE_TYPES.map((t) => (
           <Cell key={t} type={t} value={stats[t]} instant={instant} />
         ))}
       </dl>
-      <p className="strip__foot">
-        {fmtInt(chunks)} ชิ้นความจำ
-        {/* one span per item: a phone wraps between items, never inside one ("ฐาน | ข้อมูล"); the no-break space keeps
-            each "·" at the end of a line, never starting the next */}
-        {stats.recalls7d !== null && <>{'\u00a0· '}<span>เรียกใช้ 7 วัน {fmtInt(recalls)}</span></>}
-        {stats.repos !== null && <>{'\u00a0· '}<span title="repo = โฟลเดอร์โค้ดของแต่ละงานบน GitHub">GitHub {fmtInt(stats.repos)} repo</span></>}
-        {stats.dbMB !== null && <>{'\u00a0· '}<span title="ขนาดฐานข้อมูล PostgreSQL ทั้งหมดบนดิสก์ ดูแยกส่วนใน “ตัวเลขสมอง”">ฐานข้อมูล {fmtBytes(stats.dbMB * 1048576)}</span></>}
-      </p>
+      <div className="strip__foot">
+        <span className="strip__compact">{fmtInt(chunks)} ชิ้นความจำ</span>
+        {stats.recalls7d !== null && <span>เรียกใช้ใน 7 วัน <b>{fmtInt(recalls)}</b></span>}
+        {stats.repos !== null && <span>GitHub <b>{fmtInt(stats.repos)} repo</b></span>}
+        {stats.dbMB !== null && <span>ฐานข้อมูล <b>{fmtBytes(stats.dbMB * 1048576)}</b></span>}
+      </div>
       {children}
     </section>
   );

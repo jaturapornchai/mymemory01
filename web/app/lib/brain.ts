@@ -44,14 +44,14 @@ export type LogKind = 'ingest' | 'recall' | 'dream' | 'publish';
 /** System log row, newest first: counts only; `p` = project names (local mode only). */
 export type LogEntry = { t: number; k: LogKind; c: Record<string, number>; p?: string[] };
 
-/** Validated categorical palette (dark surface, CVD-safe). Nothing else may be used for node families. */
-export const COLOR = { blue: '#3987e5', aqua: '#199e70', orange: '#d95926' } as const;
+/** Shared node and legend colours. Shape and labels also identify each family. */
+export const COLOR = { blue: '#4786e5', aqua: '#24c6c9', orange: '#dd8940' } as const;
 export const FAMILY_COLOR: Record<NodeType, string> = {
   project: COLOR.blue,
   session: COLOR.aqua,
-  subagent: COLOR.aqua,
+  subagent: '#6265d6',
   note: COLOR.orange,
-  memory: COLOR.orange,
+  memory: '#a16adc',
 };
 export const TYPE_NAME: Record<NodeType, string> = {
   project: 'โปรเจ็กต์',

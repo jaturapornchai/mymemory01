@@ -13,7 +13,7 @@ export type Theme = 'dark' | 'light';
  * and still peaks at luminance ≈ 2.2, so firing nodes bloom.
  */
 export const THEME = {
-  dark: { bg: '#07090f', whiten: 0.85, boost: 1.5, accent: '#a594ff' }, // accent = globals.css --accent: the selected node
+  dark: { bg: '#050916', whiten: 0.85, boost: 1.5, accent: '#8dafff' }, // accent = globals.css --accent: the selected node
   light: { bg: '#f5f5f7', whiten: 0, boost: -0.4, accent: '#5b4ce0' },
 } as const;
 /** localStorage key of the visitor's choice; layout.tsx's inline script applies it before first paint (default dark). */
@@ -28,18 +28,18 @@ export function hexToLinear(hex: string): Vec3 {
   const v = parseInt(hex.slice(1), 16);
   return [lin(((v >> 16) & 255) / 255), lin(((v >> 8) & 255) / 255), lin((v & 255) / 255)];
 }
-/** Linear base colour per node type. Max channel is #3987e5's blue at 0.784, so resting nodes stay under bloom threshold 1. */
+/** Linear base colours stay below 1.0 before lighting. */
 export const BASE_LINEAR = Object.fromEntries(TYPES.map((t) => [t, hexToLinear(FAMILY_COLOR[t])])) as Record<NodeType, Vec3>;
 /** "สีตาม AI" lens colour of a node (linear); null = no app (hubs, memories, an unknown tool): the shader greys it. */
 export const appLinear = (n: BrainNode): Vec3 | null => (isApp(n.a) ? hexToLinear(APP_COLOR[n.a]) : null);
 
 /** Shape is the secondary encoding (hue is per family). `r` = base radius in world units. */
 export const SHAPE: Record<NodeType, { geo: 'ico' | 'octa' | 'tetra' | 'box' | 'diamond'; r: number }> = {
-  project: { geo: 'ico', r: 3.2 }, // spec start 6: nearly every project has n > 255 (size cap), r 18 hid whole clusters
-  session: { geo: 'octa', r: 2.5 },
-  subagent: { geo: 'tetra', r: 1.2 },
-  note: { geo: 'box', r: 1.8 },
-  memory: { geo: 'diamond', r: 1.8 },
+  project: { geo: 'ico', r: 2.55 },
+  session: { geo: 'octa', r: 1.75 },
+  subagent: { geo: 'tetra', r: 1.04 },
+  note: { geo: 'box', r: 1.38 },
+  memory: { geo: 'diamond', r: 0.77 }, // dense fact clusters still leave sight lines to their links
 };
 export const nodeRadius = (type: NodeType, n: number) => SHAPE[type].r * Math.min(3, 1 + 0.25 * Math.log2(1 + Math.max(0, n)));
 /** White fresnel rim strength from recall count; < 0 marks a superseded node (shader dims it and turns the rim off). */

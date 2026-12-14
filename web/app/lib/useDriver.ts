@@ -75,9 +75,15 @@ export function useDriver(store: BrainStore, sceneReady: boolean) {
     let warpSince = -1; // the warp flips every 60-400 ms; its caption label waits for 300 ms in the new state
     let fired: BrainEvent[] = []; // events passed since the last commit (playing: held between ~30 Hz ticks)
 
+    // Keep the opening replay on wall time even on dense graphs. A slow frame must not stretch the
+    // intro into a minute. Time spent in a background tab never consumes the replay.
+    const resume = () => { last = performance.now(); };
+    document.addEventListener('visibilitychange', resume);
     const loop = (now: number) => {
       raf = requestAnimationFrame(loop);
-      const dt = Math.min(0.1, (now - last) / 1000);
+      if (document.hidden) return;
+      const elapsed = introPending ? 0 : Math.max(0, (now - last) / 1000);
+      const dt = clock.current.intro === 'run' ? elapsed : Math.min(0.1, elapsed);
       last = now;
       if (introPending && !(store.at > 0 && scene.current)) return;
       const c = clock.current;
@@ -136,7 +142,10 @@ export function useDriver(store: BrainStore, sceneReady: boolean) {
       }
     };
     raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      document.removeEventListener('visibilitychange', resume);
+      cancelAnimationFrame(raf);
+    };
   }, [store]);
 
   const actions = useMemo(() => {

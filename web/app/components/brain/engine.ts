@@ -1,7 +1,7 @@
 // Engine: owns its <canvas> + WebGLRenderer, turns graph diffs / event batches into instance writes, and runs the
 // frame loop (on demand when idle, time-paced to ~30 fps on 30 fps targets, paused when hidden or 0×0). Context loss and
 // tier changes are not repaired in place: cb.lost() makes the React shell remount a fresh engine (one code path).
-import { Color, Scene, Vector2, Vector3, WebGLRenderer } from 'three';
+import { Color, Scene, SRGBColorSpace, Vector2, Vector3, WebGLRenderer } from 'three';
 import { appearAt, linkKey, upperBound, type BrainEvent, type BrainLink, type BrainNode } from '../../lib/brain';
 import { CameraRig, easeInOutCubic, type View } from './camera';
 import { Edges } from './edges';
@@ -58,8 +58,8 @@ export interface Engine {
   /** The intro reached LIVE: natural → ShockWave + bloom pulse at the centroid; skipped → 600 ms flight to the overview. */
   beat(natural: boolean): void;
   setSize(w: number, h: number): void;
-  /** CSS px of the canvas the HUD covers at the top / bottom / right: the overview fits and centres in the area left */
-  setInsets(top: number, bottom: number, right: number): void;
+  /** CSS px of the canvas the HUD covers at the top / bottom / right / left: the overview fits and centres in the area left */
+  setInsets(top: number, bottom: number, right: number, left: number): void;
   getView(): View | null;
   dispose(): void;
 }
@@ -727,17 +727,17 @@ export function createEngine(host: HTMLElement, o: EngineOptions): Engine {
       return hsh >>> 0;
     },
     /**
-     * palette check over the whole frame: share of saturated pixels near the 3 family hues + near-white share. A pixel whose
+     * palette check over the whole frame: share of saturated pixels near the family hues + near-white share. A pixel whose
      * 3x3 neighbourhood holds two different on-palette families is an antialiasing resolve between two nodes (the 4x MSAA
-     * mix of blue|green|orange lands between their hues): counted in `blend`, left out of the ratio. A hue shift inside a
+     * mix of different families lands between their hues): counted in `blend`, left out of the ratio. A hue shift inside a
      * node (3+ px wide) has no such neighbours and still counts as off.
      */
     hueStats() {
       const W = gl.drawingBufferWidth;
       const H = gl.drawingBufferHeight;
       const px = readPixels(0, 0, W, H);
-      const HUES = [213, 159, 17];
-      const cls = new Int16Array(W * H).fill(-1); // -1 not saturated, 0..2 = HUES index, 100 + 10° bin = off palette
+      const HUES = TYPES.map((t) => new Color(...BASE_LINEAR[t]).getHSL({ h: 0, s: 0, l: 0 }, SRGBColorSpace).h * 360);
+      const cls = new Int16Array(W * H).fill(-1); // -1 not saturated, 0..4 = HUES index, 100 + 10° bin = off palette
       let sat = 0;
       let on = 0;
       let white = 0;
@@ -885,9 +885,9 @@ export function createEngine(host: HTMLElement, o: EngineOptions): Engine {
       lastTs = 0;
       invalidate();
     },
-    setInsets(top, bottom, right) {
+    setInsets(top, bottom, right, left) {
       dbg.insets = [top, bottom, right];
-      rig.setInsets(top, bottom, right);
+      rig.setInsets(top, bottom, right, left);
       invalidate();
     },
     getView: () => (rig.framed ? rig.getView() : null),

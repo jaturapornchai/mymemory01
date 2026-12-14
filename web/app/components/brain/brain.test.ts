@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FAMILY_COLOR, type BrainNode, type NodeType } from '../../lib/brain.ts';
 import { addAdjacency, echoOf, placeFallback, SlotTable, type SlotDiff } from './slots.ts';
-import { BASE_LINEAR, fireColor, hexToLinear, srgb, TYPE_INDEX } from './style.ts';
+import { BASE_LINEAR, fireColor, hexToLinear, srgb, TYPES, TYPE_INDEX } from './style.ts';
 import { Governor, initialTier, type TierEnv } from './quality.ts';
 
 const node = (id: string, type: NodeType = 'session', n = 1): BrainNode => ({ id, type, n, t0: 0, t1: 0, u: 0 });
@@ -111,7 +111,7 @@ test('palette: linear bases round-trip to FAMILY_COLOR and stay below bloom thre
 
 test('fireColor never invents a hue (both themes): within ±15° of base or desaturated (< 0.15) after clipping', () => {
   for (const theme of ['dark', 'light'] as const) {
-    for (const t of ['project', 'session', 'note'] as const) {
+    for (const t of TYPES) {
       const [h0] = hueSat(BASE_LINEAR[t]);
       for (let i = 0; i <= 100; i++) {
         const [h, s] = hueSat(fireColor(BASE_LINEAR[t], i / 100, theme));

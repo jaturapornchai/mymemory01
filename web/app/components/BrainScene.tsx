@@ -48,7 +48,7 @@
  *                 re-applies it without the pulse.
  *  onReady?()     the first engine exists (or WebGL2 is unsupported): the intro waits for it, so engine creation does
  *                 not stall its opening second. May be called again on a remount.
- *  HUD insets     NOT a prop: measured from the HUD's DOM (.strip bottom; .timeline top, phones ≤ 719 px also the
+ *  HUD insets     NOT a prop: measured from the HUD's DOM (.strip right or bottom; .timeline top, phones ≤ 719 px also the
  *                 .details sheet top; ≤ 480 px tall the intro's .caption top; above 719 px the laid-out .side panel's
  *                 left edge; the open .how panel: a phone's bottom sheet its top, elsewhere a right drawer its left edge) to fit the overview between them. Renaming those classes, the breakpoints or .stage's
  *                 data-phase / data-table breaks the framing silently; scene-check asserts the insets are > 0.
@@ -209,7 +209,11 @@ function BrainSceneImpl(props: BrainSceneProps) {
         !phone.matches && side?.getClientRects().length && stage.dataset.table !== 'on' ? Math.max(0, host.clientWidth - side.offsetLeft) : 0,
         !sheet && how ? Math.max(0, host.clientWidth - how.offsetLeft) : 0,
       );
-      engine.current?.setInsets(strip?.offsetHeight ? strip.offsetTop + strip.offsetHeight : 0, Math.max(...edges), right);
+      // In the wide layout the legend sits beside the map, so only the header occupies its top edge.
+      const left = strip?.offsetWidth && getComputedStyle(strip).getPropertyValue('--rail').trim() === '1'
+        ? strip.offsetLeft + strip.offsetWidth : 0;
+      const top = left ? box('.hud-header') : strip;
+      engine.current?.setInsets(top?.offsetHeight ? top.offsetTop + top.offsetHeight : 0, Math.max(...edges), right, left);
     };
     const ro = new ResizeObserver(measure);
     for (const el of [host, box('.hud-header'), box('.strip'), box('.timeline'), box('.details'), box('.side')]) if (el) ro.observe(el);

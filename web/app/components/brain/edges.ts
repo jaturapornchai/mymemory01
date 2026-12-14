@@ -94,10 +94,10 @@ vec3 hue(vec3 c) { return c / max(max(c.r, c.g), max(c.b, 1e-4)); }
 void main() {
   if (vU > vGrow) discard; // growth: draws from source to target
   if (vDash > 0.5 && fract(vU * vLen / 4.0) > 0.5) discard;
-  // neutral grey-white body; only the last 20% at each end tints toward that endpoint's hue
-  vec3 tint = mix(hue(vColA), vec3(1.0), smoothstep(0.0, 0.2, vU));
-  tint = mix(tint, hue(vColB), smoothstep(0.8, 1.0, vU));
-  vec3 col = tint * 0.55 * vGain * (1.0 - 0.75 * uSpot); // spotlight: bodies fade, comets stay bright
+  // Thin, dim filaments keep dense groups legible. Live pulses retain priority over ambient motion.
+  vec3 ends = mix(hue(vColA), hue(vColB), smoothstep(0.0, 1.0, vU));
+  vec3 tint = mix(ends, vec3(1.0), 0.16);
+  vec3 col = tint * mix(0.26, 0.55, uLight) * vGain * (1.0 - 0.75 * uSpot);
   vec3 fam = vDir < 0.0 ? vColB : vColA;
   vec3 src = mix(fam, vec3(1.0), 0.7);
   float head = 0.0;
@@ -106,7 +106,11 @@ void main() {
     else head = comet(travel(vSince, vLen) - (vDir < 0.0 ? 1.0 - vU : vU), 0.25 + 0.2 * vStr);
     col += src * (1.0 + 3.0 * head * (1.0 - uReduced) * (1.0 + vStr)) * head * (1.0 + 0.6 * vStr); // head goes past 1 and blooms
   }
-  if (vAmb >= 0.0 && uReduced < 0.5) col += uAmbI * comet(fract(uTime * 0.15 + vAmb) - vU);
+  if (vAmb >= 0.0 && uReduced < 0.5) {
+    float pos = fract(uTime * (0.12 + 0.06 * vAmb) + vAmb) * 1.3;
+    float trail = comet(pos - vU, 0.3);
+    col += uAmbI * mix(tint, vec3(1.0), 0.34) * trail * (1.0 - 0.8 * uSpot);
+  }
   col *= vFade;
   if (uLight > 0.5) col = mix(uBg, mix(tint * 0.22, fam * 0.7, head), clamp(dot(col, vec3(0.2126, 0.7152, 0.0722)) * 4.0, 0.0, 0.85));
   gl_FragColor = vec4(col, 1.0);

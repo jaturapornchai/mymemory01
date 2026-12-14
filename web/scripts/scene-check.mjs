@@ -82,8 +82,8 @@ const empty = (b) => JSON.stringify({ v: 1, mode: b.mode, at: b.at, stats: b.sta
 const degree = new Map();
 for (const l of real.links) for (const e of [l.source, l.target]) degree.set(e, (degree.get(e) ?? 0) + 1);
 const hubId = [...degree].sort((a, b) => b[1] - a[1])[0][0];
-const FAMILY = { project: '#3987e5', session: '#199e70', subagent: '#199e70', note: '#d95926', memory: '#d95926' };
-const BG = { dark: '#07090f', light: '#f5f5f7' }; // brain/style.ts THEME[*].bg; one node palette for both themes
+const FAMILY = { project: '#4786e5', session: '#24c6c9', subagent: '#6265d6', note: '#dd8940', memory: '#a16adc' };
+const BG = { dark: '#050916', light: '#f5f5f7' }; // brain/style.ts THEME[*].bg; one node palette for both themes
 const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 
 // ── static server for out/ ──

@@ -93,11 +93,17 @@ void main() {
   float fres = rim * pow(1.0 - abs(dot(N, V)), 3.0);
   col = mix(col, uBg, 0.55 * sup); // superseded fade before the rim and key light: the selection rim and facets survive it
   col = uLight > 0.5 ? col * (1.0 - 0.5 * fres) : col + fres; // light: an ink edge instead of a white glow
-  // luminance-only key light per facet so shapes read as solids (scalar: hue unchanged; max ×1.0 keeps rest < bloom)
-  col *= mix(0.65 + 0.35 * max(dot(N, normalize(vec3(-0.4, 0.7, 0.6))), 0.0), 1.0, uProbe);
+  // The near facets catch a soft key and a narrow glint. The analytic motion uses the engine clock,
+  // preserving the exact silhouette and location that the CPU picks.
+  vec3 key = normalize(vec3(-0.38, 0.65, 0.68));
+  float lit = max(dot(N, key), 0.0);
+  float glint = pow(max(dot(N, normalize(key + V)), 0.0), 14.0);
+  float dark = (1.0 - uLight) * (1.0 - uProbe) * (1.0 - sup);
+  col *= mix(0.61 + 0.39 * lit, 1.0, uProbe);
+  col += dark * (vBase * (0.34 + 0.66 * lit + 0.48 * fres) + vec3(0.65 * glint));
   // light: the ink rim is faint on flat facets, so a selected node also darkens (scalar: hue unchanged); dark's white
   // rim reads on its own
-  col *= 1.0 - 0.3 * vSel * uLight;
+  col *= 1.0 - uLight * (0.3 * vSel + 0.26 * (1.0 - uProbe));
   // the accent on the selection's silhouette only: the face keeps its family hue (a 40 % mix turned aqua into project
   // blue); the reticle (RING_*) finds it from afar
   col = mix(col, uAccent, vSel * smoothstep(0.25, 0.75, 1.0 - abs(dot(N, V))));
@@ -129,6 +135,7 @@ varying vec2 vUv;
 void main() {
   float d = length(vUv);
   float a = clamp(1.5 - abs(d - 1.0) / fwidth(d), 0.0, 1.0);
+  a = max(a, 0.52 * exp(-14.0 * abs(d - 1.0)));
   if (a <= 0.0) discard;
   gl_FragColor = vec4(uAccent, a);
   #include <colorspace_fragment>

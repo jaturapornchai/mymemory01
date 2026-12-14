@@ -7,7 +7,7 @@ import type { DataStatus } from '../lib/useBrainData';
 import { SPEEDS, type Replay, type useDriver } from '../lib/useDriver';
 
 const DAY = 86400;
-const CHART_H = 56;
+const CHART_H = 42;
 const AXIS_H = 18;
 
 type Actions = ReturnType<typeof useDriver>['actions'];
@@ -36,7 +36,7 @@ export function Timeline(props: { store: BrainStore; domain: [number, number]; r
   const bw = W / days;
   const barsD = useMemo(() => {
     if (!W) return '';
-    const gap = bw > 3 ? 1 : 0;
+    const gap = bw > 3 ? Math.min(3, bw * 0.35) : 0;
     return bins
       .map((v, i) => {
         if (!v) return '';
@@ -94,6 +94,7 @@ export function Timeline(props: { store: BrainStore; domain: [number, number]; r
   return (
     <section className="timeline panel" aria-label="ไทม์ไลน์กิจกรรมและการเล่นซ้ำ">
       <div className="tl__controls">
+        <strong className="tl__title">ไทม์ไลน์กิจกรรม</strong>
         <button
           type="button"
           className="btn btn--icon btn--play"
@@ -138,6 +139,11 @@ export function Timeline(props: { store: BrainStore; domain: [number, number]; r
         {W > 0 && (
           <svg width={W} height={CHART_H + AXIS_H} aria-hidden="true">
             <defs>
+              <linearGradient id="tl-spectrum">
+                <stop stopColor="var(--chart-start)" />
+                <stop offset=".54" stopColor="var(--accent)" />
+                <stop offset="1" stopColor="var(--chart-end)" />
+              </linearGradient>
               <clipPath id="tl-played">
                 <rect x="0" y="0" width={Math.max(0, headX)} height={CHART_H} />
               </clipPath>

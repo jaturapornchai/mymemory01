@@ -3,21 +3,22 @@
 :root,
 html[data-theme='dark'] {
   color-scheme: dark;
-  --bg: #07090f; /* = brain/style.ts THEME.dark.bg */
-  --surface: rgba(16, 18, 24, 0.8); /* .58 / .72 let a close-up cluster behind the glass pull text-3 to 3.4 / 4.2:1 */
-  --surface-solid: rgba(14, 16, 22, 0.9);
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --hilite: rgba(255, 255, 255, 0.05);
-  --fill: rgba(255, 255, 255, 0.06); /* hover rows, segmented tracks */
-  --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-  --glass: blur(20px) saturate(160%);
-  /* WCAG ratios on the composited panel #0c0e14: 17.4 / 7.8 / 6.1 / 7.6 (text-3 on a hovered row: 5.4). text-3 was
-     #828893 (5.4): a zoomed-in cluster behind the glass pulled it to 4.2 */
-  --text: #f2f3f5;
-  --text-2: #a1a5ae;
-  --text-3: #8b919c;
-  --accent: #a594ff; /* only: live dot, playhead, active segment, focus ring, pressed toggles */
+  --bg: #050916; /* = brain/style.ts THEME.dark.bg */
+  --surface: rgba(10, 17, 37, 0.78);
+  --surface-solid: rgba(10, 17, 37, 0.94);
+  --border: rgba(150, 188, 255, 0.16);
+  --border-strong: rgba(159, 198, 255, 0.34);
+  --hilite: rgba(183, 218, 255, 0.045);
+  --fill: rgba(136, 173, 248, 0.09);
+  --shadow: 0 12px 36px #0003;
+  --glass: blur(18px) saturate(125%);
+  --text: #f1f6ff;
+  --text-2: #b0c0db;
+  --text-3: #96a8c7;
+  --accent: #8dafff;
+  --chart-start: #4ee0df;
+  --chart-end: #c08af8;
+  --live: #46e4b5;
   --on-accent: #0c0a1f;
 }
 html[data-theme='light'] {
@@ -36,12 +37,15 @@ html[data-theme='light'] {
   --text-2: #5f6068;
   --text-3: #6a6a72;
   --accent: #5b4ce0;
+  --chart-start: #087b96;
+  --chart-end: #863ca8;
+  --live: #08755b;
   --on-accent: #fff;
 }
 :root {
   /* Inter for Latin, Anuphan for Thai (next/font variables on <html>); weights 400 / 500 / 600 only */
   --font: var(--font-latin), var(--font-thai), system-ui, sans-serif;
-  --gap: 12px;
+  --gap: clamp(12px, 1.45vw, 24px);
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
@@ -116,7 +120,7 @@ button {
   gap: var(--gap);
   padding: max(var(--gap), env(safe-area-inset-top)) max(var(--gap), env(safe-area-inset-right)) max(var(--gap), env(safe-area-inset-bottom)) max(var(--gap), env(safe-area-inset-left));
   pointer-events: none; /* only panels and controls take the pointer; the empty centre drags the camera */
-  grid-template-columns: minmax(0, 1fr) minmax(0, 340px);
+  grid-template-columns: minmax(0, 1fr) minmax(0, clamp(274px, 21vw, 332px));
   grid-template-rows: auto minmax(0, 1fr) auto auto;
   grid-template-areas:
     'head head'
@@ -153,7 +157,7 @@ button {
   -webkit-backdrop-filter: var(--glass);
   backdrop-filter: var(--glass);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: 18px;
   box-shadow: inset 0 1px 0 var(--hilite), var(--shadow);
   animation: rise 240ms var(--ease) backwards;
 }
@@ -364,26 +368,53 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
   content: '';
   position: absolute;
   z-index: -1;
-  inset: -40px -40px -56px;
+  inset: -40px 0 -56px;
   background: linear-gradient(var(--bg) calc(100% - 56px), transparent);
   opacity: 0.8;
   pointer-events: none;
 }
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
-  /* bare header over the scene: a halo in the page colour keeps it legible over bright edges and clusters */
-  text-shadow: 0 0 1px var(--bg), 0 0 3px var(--bg), 0 0 6px var(--bg), 0 0 12px var(--bg); /* tight layers mask 1px edges */
+  text-shadow: 0 1px 6px var(--bg);
+}
+.brand > .glyph {
+  filter: drop-shadow(0 0 8px #5097ff88);
 }
 .brand__title {
   margin: 0;
   white-space: nowrap;
-  font: 600 16px/1.2 var(--font);
-  letter-spacing: -0.01em; /* Latin wordmark only: Thai is never letter-spaced */
+  font: 600 23px/1.2 var(--font);
+  letter-spacing: -0.045em;
 }
+.brand__title span { color: var(--accent); }
 .brand__sub {
-  margin: 2px 0 0;
-  font-size: 12px;
+  margin: 0 0 0 7px;
+  border-left: 1px solid var(--border-strong);
+  padding-left: 16px;
+  font-size: 13px;
   color: var(--text-2);
+}
+.hud-header {
+  padding: 0 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+.hud-header .btn, .side__tools .btn { border-radius: 10px; }
+.hud-header .btn--ask, .side__tools .btn--ask {
+  color: var(--on-accent);
+  font-weight: 600;
+  background: var(--accent);
+}
+.hud-header .btn--ask:hover, .side__tools .btn--ask:hover { filter: brightness(1.1); }
+.pill[data-state='live'] { color: var(--live); }
+.pill[data-state='live'] .pill__dot {
+  background: var(--live);
+  box-shadow: 0 0 10px var(--live);
+}
+@media (max-width: 990px) {
+  .brand__sub { display: none; }
 }
 .hud-header__tools {
   display: flex;
@@ -436,14 +467,72 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
   }
 }
 .strip__foot {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 10px;
   margin: 0;
   padding: 6px 14px 7px;
   border-top: 1px solid var(--border);
   font-size: 12px;
   color: var(--text-2);
 }
-.strip__foot > span {
-  white-space: nowrap;
+.strip__foot > span { white-space: nowrap; }
+.strip__foot b { font-weight: 500; color: var(--text); }
+.strip__foot > span + span { border-left: 1px solid var(--border-strong); padding-left: 10px; }
+.strip__total { display: none; }
+html[data-theme='dark'] :is(.stat__label, .feed__row) .glyph { filter: saturate(1.15) brightness(1.25); }
+html[data-theme='light'] :is(.stat__label, .feed__row) .glyph { filter: brightness(0.76); }
+@media (min-width: 1040px) and (min-height: 625px) {
+  .strip {
+    --rail: 1;
+    width: clamp(250px, 18.5vw, 290px);
+    max-height: 100%;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  .strip__total {
+    display: flex;
+    flex-direction: column;
+    padding: 17px 20px 14px;
+    font-size: 13px;
+    color: var(--text-2);
+    background: linear-gradient(115deg, var(--fill), transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .strip__total strong {
+    color: var(--text);
+    font: 600 clamp(30px, 2.6vw, 40px)/1.2 var(--font);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.038em;
+    margin-top: 4px;
+  }
+  .strip__cells { display: block; padding: 10px 20px; }
+  .stat {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: clamp(4px, 0.7vh, 8px) 0;
+  }
+  .stat + .stat { border-left: 0; }
+  .stat__label { display: flex; align-items: center; font-size: 14px; }
+  .stat__label .glyph { margin-right: 10px; width: 15px; height: 15px; }
+  .stat__value { font-size: 16px; margin: 0; }
+  .strip__foot {
+    display: grid;
+    gap: 5px;
+    padding: 12px 20px;
+    color: var(--text-3);
+  }
+  .strip__foot > span { display: flex; justify-content: space-between; }
+  .strip__foot > span + span { border: 0; padding: 0; }
+  .strip__foot .strip__compact { display: none; }
+  .strip__foot:not(:has(b)) { display: none; }
+  .strip .howrow { padding: 12px; }
+  .strip .howrow__btns { width: 100%; gap: 6px; }
+  .strip .howrow__btns .btn { flex: 1; padding-inline: 7px; height: 34px; }
+  .strip .howrow__btns .howrow__open { flex-basis: 100%; }
+  .strip .appkey { padding: 5px 6px; }
 }
 .glyph {
   flex: none;
@@ -467,7 +556,7 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 14px 8px 8px;
+  padding: 3px 16px 0;
   border-bottom: 1px solid var(--border);
 }
 .side__hint {
@@ -477,33 +566,31 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
 }
 .tabs {
   display: inline-flex;
-  padding: 3px;
-  border-radius: 999px;
-  background: var(--fill);
+  gap: 15px;
 }
 .tab {
-  height: 30px;
-  padding: 0 12px;
-  font: 600 13px/1 var(--font);
-  color: var(--text-2);
+  padding: 0;
+  height: 45px;
+  cursor: pointer;
+  font: 600 14px/1 var(--font);
+  color: var(--text-3);
   background: none;
   border: 0;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: color 120ms, background-color 120ms, transform 120ms;
+  border-bottom: 2px solid transparent;
+  transition: color 150ms, border-color 150ms;
 }
-.tab:hover {
-  color: var(--text);
-}
+.tab:hover { color: var(--text); }
 .tab[aria-pressed='true'] {
-  color: var(--on-accent);
-  background: var(--accent); /* the active segment, like the speed thumb (a surface-on-fill tab was 1.1:1 to its track) */
+  color: var(--accent);
+  border-bottom-color: currentColor;
 }
 .feed__list,
 .syslog__list {
   list-style: none;
   margin: 0;
-  padding: 4px 0;
+  padding: 6px 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
   min-height: 0;
   overflow-y: auto;
 }
@@ -513,7 +600,8 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
   grid-template-areas: 'g what time' '. meta meta';
   column-gap: 10px;
   width: 100%;
-  padding: 6px 14px;
+  padding: 9px 16px;
+  position: relative;
   font-size: 13px;
   line-height: 1.6;
   text-align: left;
@@ -521,6 +609,15 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
   border: 0;
   cursor: pointer;
   transition: background-color 120ms, transform 120ms;
+}
+.feed__list li:not(:last-child) .feed__row::after {
+  content: '';
+  position: absolute;
+  top: 30px;
+  bottom: -9px;
+  left: 22.5px;
+  width: 1px;
+  background: var(--border);
 }
 .feed__row:hover {
   background: var(--fill);
@@ -663,19 +760,46 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
   flex-wrap: wrap;
   margin-bottom: 8px;
 }
+.tl__title {
+  margin-right: 8px;
+  font: 600 14px/1.3 var(--font);
+}
+@media (max-width: 719px) {
+  .tl__title { display: none; }
+  .brand { gap: 6px; }
+  .brand__title { font-size: 17px; }
+  .brand > .glyph { width: 24px; height: 24px; }
+  .hud-header { padding-bottom: 7px; }
+  .hud-header .pill { padding-inline: 8px; font-size: 11px; }
+  .strip__foot { font-size: 11px; }
+  .strip__foot:has(> span:nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px; }
+  .strip__foot:has(> span:nth-child(4)) > span:nth-child(odd) { padding: 0; border: 0; }
+}
+@media (max-width: 440px) {
+  .tl__readout { font-size: 12px; }
+  .tl__controls { gap: 5px; }
+  .tl__controls .seg__btn { min-width: 32px; padding: 0 4px; }
+  .tl__controls .btn--live { padding-inline: 8px; }
+  .side__tools { flex-wrap: wrap; }
+  .side__tools .btn { padding-inline: 8px; }
+}
+@media (max-width: 395px) {
+  .brand > .glyph { display: none; }
+  .brand__title { font-size: 15px; }
+}
 .btn--live[aria-pressed='true'] {
   border-color: var(--border-strong);
 }
 .tl__readout {
   margin-left: auto;
-  font: 600 15px/1 var(--font);
+  font: 600 15px/1.3 var(--font);
 }
 /* the caption already shows the date; on a 360 px phone it would wrap to its own row and jump back at LIVE */
 .stage[data-phase='intro'] .tl__readout {
   display: none;
 }
 .tl__chart {
-  height: 74px; /* CHART_H 56 + AXIS_H 18 */
+  height: 60px; /* CHART_H 42 + AXIS_H 18 */
   border-radius: 4px;
   cursor: ew-resize;
   touch-action: none;
@@ -690,8 +814,8 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
   fill-opacity: 0.72; /* ≥ 3:1 against the panel (.35 was 1.6:1): the unplayed bars are the activity being scrubbed into */
 }
 .tl__bar--played {
-  fill: var(--text);
-  fill-opacity: 0.85;
+  fill: url(#tl-spectrum);
+  fill-opacity: 0.9;
 }
 .tl__base,
 .tl__tick {
@@ -727,9 +851,25 @@ html.theme-flip :is(.btn, .tab, .seg__btn, .seg__thumb) {
 .stage[data-phase='boot'] :is(.strip, .side, .timeline) {
   display: none;
 }
-/* the camera keeps the hidden side panel's column free (no slide at the reveal): centre the caption over the brain */
+/* Compact screens reserve the activity column, while desktop centres between both rails. */
 .stage[data-phase='intro'] .caption {
   grid-column: 1;
+}
+@media (min-width: 1040px) and (min-height: 625px) {
+  .stage[data-phase='intro'] .caption {
+    grid-area: side;
+    align-self: start;
+    width: 100%;
+    justify-content: space-between;
+    padding: 18px 14px 18px 20px;
+    border-radius: 18px;
+  }
+  .stage[data-phase='intro'] .caption__date { font-size: 22px; }
+  .stage[data-phase='intro'] .caption__skip {
+    min-width: 56px;
+    background: var(--fill);
+    border-color: var(--border-strong);
+  }
 }
 /* a node picked mid-intro opens the details panel in that cell: the caption covered its buttons; the side column is empty */
 @media (min-width: 720px) {
@@ -1176,6 +1316,15 @@ html[data-tier='low'] .pill {
   .hubs thead th {
     white-space: nowrap;
   }
+}
+@media (max-width: 355px) {
+  .strip__cells { grid-template-columns: repeat(5, minmax(0, auto)); }
+  .stat { padding: 6px 2px; text-align: center; }
+  .stat__label { font-size: 11px; }
+  .stat__label .glyph { display: block; margin: 0 auto 2px; }
+  .stat__value { font-size: 16px; }
+  .strip .howrow__btns .btn--sm { font-size: 11px; padding-inline: 5px; }
+  .hud-header .btn--hud { padding-inline: 9px; }
 }
 /* 44 px touch targets, after the phone block (its cell padding would win): table buttons fill their cells; tabs and
    speed buttons reach over the track's dead 3-4 px padding without changing the look */

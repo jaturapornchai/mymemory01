@@ -1,10 +1,19 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { parseEnv } from 'node:util';
 import pg from 'pg';
 
 export const ROOT = join(import.meta.dirname, '..');
 const ENV = join(ROOT, '.env');
-if (existsSync(ENV)) process.loadEnvFile(ENV);
+// A hermetic test (scratch MEMHUB_PG_SCHEMA) clears these serving-policy flags; a child process must not read them back from
+// this machine's .env. A test that wants one sets it in the env itself, which still wins.
+const POLICY = new Set(['MEMHUB_ANTHROPIC_ONLY', 'MEMHUB_PRIVATE_SOURCES', 'MEMORY_HUB_INTERNAL', 'ANTHROPIC_BASE_URL']);
+if (existsSync(ENV)) {
+  for (const [k, v] of Object.entries(parseEnv(readFileSync(ENV, 'utf8')))) {
+    if (k in process.env || (process.env.MEMHUB_PG_SCHEMA && POLICY.has(k))) continue; // loadEnvFile never overrides either
+    process.env[k] = v;
+  }
+}
 
 // hnsw.ef_search (A/B: MEMHUB_EF_SEARCH, an integer 1..1000; else 400)
 const ef = Number(process.env.MEMHUB_EF_SEARCH);

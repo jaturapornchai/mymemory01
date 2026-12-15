@@ -3,9 +3,15 @@
 // (ARCHIVE_ROOT/_projects.json, github/_local.json, MEMHUB_PROJECT_MAP, and Postgres state 'project:aliases') into one
 // canonical project path (or _global), plus secondary related_projects when a note bridges two repos.
 import { existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type pg from 'pg';
 import { canonicalProject, catchAll, normProject, projectMap, projectName, resolveProjectChain, sameTree } from './importer.ts';
 import { isGlobalFact } from './notes.ts';
+
+// memory-hub's own checkout: upstream lives in D:\memoryhub, a fork may not (D:\MEM-HUB)
+const SELF = normProject(join(import.meta.dirname, '..'));
+/** The meta memory-system project: talk in it is usually about other projects. */
+export const isSelfProject = (p: string) => !!p && (p === SELF || p.endsWith('/memoryhub'));
 
 /** Compact alphanumeric key ("memory-hub" / "Memory_Hub" → "memoryhub"). */
 export const slugKey = (s: string) => s.trim().toLowerCase().replace(/[-_\s]+/g, '');
@@ -222,7 +228,7 @@ async function buildCatalogue(db: pg.Pool, key: string): Promise<Catalogue> {
   for (const r of activeFactRows) {
     const txt = String(r.text ?? '');
     const proj = canonOf(String(r.project ?? ''));
-    if (!proj || proj.endsWith('/memoryhub')) continue; // memoryhub is the meta memory system: discussions here cite other projects' accounts/domains
+    if (!proj || isSelfProject(proj)) continue; // memoryhub is the meta memory system: discussions here cite other projects' accounts/domains
     const { ids, domains, idQueries } = extractSharedEntities(txt);
     for (const id of ids) recordEnt(id, proj);
     for (const d of domains) recordEnt(d, proj);
@@ -240,7 +246,7 @@ async function buildCatalogue(db: pg.Pool, key: string): Promise<Catalogue> {
       for (const r of cRes.rows) {
         const txt = String(r.text ?? '');
         const proj = canonOf(String(r.project ?? ''));
-        if (!proj || proj.endsWith('/memoryhub')) continue;
+        if (!proj || isSelfProject(proj)) continue;
         for (const id of extractSharedEntities(txt).ids) recordEnt(id, proj);
       }
     } catch {}
@@ -426,7 +432,7 @@ export async function inferFactProject(
   let project = cwdCanon;
   if (!cwdCanon) {
     project = subjectProj || firstPathProj || '';
-  } else if (cwdCanon.endsWith('/memoryhub') && !mentionsMemoryHub && (subjectProj || firstPathProj)) {
+  } else if (isSelfProject(cwdCanon) && !mentionsMemoryHub && (subjectProj || firstPathProj)) {
     project = subjectProj || firstPathProj;
   } else if (subjectProj && subjectProj !== cwdCanon && !sameTree(subjectProj, cwdCanon) && !namesCwdInHead) {
     project = subjectProj;
@@ -434,7 +440,7 @@ export async function inferFactProject(
 
   if (!project) return { project: '', isGlobal: true, relatedProjects: [] };
   const relatedSet = new Set<string>();
-  if (cwdCanon && cwdCanon !== project && !sameTree(cwdCanon, project) && !(cwdCanon.endsWith('/memoryhub') && !mentionsMemoryHub)) {
+  if (cwdCanon && cwdCanon !== project && !sameTree(cwdCanon, project) && !(isSelfProject(cwdCanon) && !mentionsMemoryHub)) {
     relatedSet.add(cwdCanon);
   }
   for (const p of paths.positive) {

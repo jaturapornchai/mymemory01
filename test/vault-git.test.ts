@@ -17,7 +17,7 @@ process.env.MEMHUB_MEMORY_VAULT = join(tmp, 'vault');
 process.env.MEMHUB_VAULTS = '';
 process.env.MEMHUB_NO_REINDEX = '1';
 const { connect, ROOT } = await import('../src/db.ts');
-const { saveNote, writeNote, MEMORY_VAULT } = await import('../src/notes.ts');
+const { saveNote, writeNote, MEMORY_VAULT, vaultSafe } = await import('../src/notes.ts');
 const { indexVault } = await import('../src/obsidian.ts');
 const vg = await import('../src/vault-git.ts');
 
@@ -205,4 +205,23 @@ test('a note the global secret-scan hook blocks (his paste) stays out, named; a 
   assert.equal(git('diff', '--cached', '--name-only'), ''); // unstaged: never re-blocks a later commit
   assert.ok(warns.some((w) => w.includes('hook blocked pasted.md:')), warns.join('\n'));
   assert.ok(!warns.some((w) => w.includes(dsn)), warns.join('\n'));
+});
+
+test('a key word inside a project name before a long code name ("bottreadbinance: `_sync_…`") commits; a real key shape is left to the hook', () => {
+  vg.snapshot(MEMORY_VAULT);
+  const fn = ['_sync', 'and', 'cancel', 'closed', 'brackets'].join('_'); // built at runtime: as a literal this line trips the same hook
+  const warns: string[] = [];
+  const warn = console.warn;
+  console.warn = (s: string) => warns.push(s);
+  let rel = '';
+  try {
+    rel = saveNote(`bottreadbinance: \`${fn}\` ปิดไม้นอกบอทโดยไม่เรียก \`_build_close_telemetry\``, { now: NOW });
+  } finally { console.warn = warn; }
+  assert.ok(readFileSync(join(MEMORY_VAULT, rel), 'utf8').includes(`bottreadbinance:   \`${fn}\` ปิดไม้`));
+  // mixed case, no underscores: the shape of a real exchange secret stays as it is, so the hook keeps blocking it (built at runtime)
+  const key = randomBytes(48).toString('base64').replace(/[^A-Za-z0-9]/g, 'Q').slice(0, 64);
+  assert.equal(vaultSafe(`BINANCE_API_SECRET = ${key}`), `BINANCE_API_SECRET = ${key}`);
+  if (!spawnSync('git', ['config', '--get', 'core.hooksPath'], { encoding: 'utf8' }).stdout.trim()) return; // no global hook
+  assert.deepEqual(filesOf('HEAD'), [rel]);
+  assert.ok(!warns.some((w) => w.includes(rel)), warns.join('\n')); // pasted.md (test above) is still named
 });

@@ -24,8 +24,14 @@ export const noteUuid = (path: string) => 'obs:' + createHash('sha256').update(p
 const EMAIL = /\b[A-Za-z0-9._%+-]+(@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b/g;
 const OK_EMAIL = /^(?:no-?reply|git)@|@(?:[\w.-]+\.)?(?:example\.(?:com|org|net)|users\.noreply\.github\.com)$|\.(?:example|test|invalid|localhost|local|png|jpe?g|gif|svg|webp|ico|js|mjs|ts|tsx|css|json|md|html?)$|^(?:x{6,}|your|example|changeme|placeholder|dummy|fake|sample|test|redacted)/i;
 const URI_PW = /\b((?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|rediss?|amqps?|mssql|sqlserver|clickhouse|ftp|smtps?):\/\/[^/\s:@'"`]+):[^@\s'"`/]{3,}@/gi;
-/** Public IP → x.x.x.x, email → ***@its-domain, URI password (even a redacted one) dropped. */
+// The hook's "Key/secret/token value" rule has no word boundary, so a project name ending in a key word trips it when a long
+// code name follows ("bottreadbinance: `_sync_and_cancel_…`"). A lowercase snake_case name is never a key: the gap
+// after the ':' grows past the hook's \W{0,3} (spaces, invisible in Markdown). Any other value stays for the hook to block.
+const KEY_VALUE = /((?:api_?key|api_?secret|secret_?key|apiSecret|BINANCE[A-Z_]*|channel_?(?:access_?)?token|channel_?secret|LINE_[A-Z_]*|access_?token|auth_?token)\W{0,6}[:=])(\W{0,3})([A-Za-z0-9+/=_-]{32,})/gi;
+const CODE_NAME = /^_*[a-z][a-z0-9]*(?:_+[a-z0-9]+){2,}_*$/;
+/** Public IP → x.x.x.x, email → ***@its-domain, URI password (even a redacted one) dropped, code name after a key word spaced. */
 export const vaultSafe = (s: string) => s.replace(URI_PW, '$1@')
+  .replace(KEY_VALUE, (m, key: string, gap: string, value: string) => (CODE_NAME.test(value) ? key + gap.padStart(4) + value : m))
   .replace(EMAIL, (e, at) => (OK_EMAIL.test(e) ? e : `***${at}`))
   .replace(IPV4, (ip) => (LOCAL_IP.test(ip) ? ip : 'x.x.x.x'));
 

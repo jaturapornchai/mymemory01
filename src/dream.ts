@@ -1,7 +1,7 @@
 // Dream: distil finished AI sessions (every app: sources.tool except obsidian) into session cards + facts (notes in the
 // memory-hub vault), reconcile new facts with existing ones (ADD / NOOP / UPDATE / SUPERSEDE, never delete), then rebuild the synapses (synapse.ts) and hub notes.
-// LLM = Ollama Cloud (default since ลุงจืด 2026-10-29), Claude (claude -p with Anthropic auth, or answered by Claude agents through
-// request/result files), or DeepSeek's API (ลุงจืด 2026-10-10, --runner deepseek). Claude-only sources (Google = kind 'doc', chats shown them = hide_as) are never dreamed.
+// LLM = Claude (default since ลุงจืด 2026-12-16: claude -p with Anthropic auth, or answered by Claude agents through
+// request/result files), Ollama Cloud (--runner ollama), or DeepSeek's API (ลุงจืด 2026-10-10, --runner deepseek). Claude-only sources (Google = kind 'doc', chats shown them = hide_as) are never dreamed.
 // Design + sources: docs/research/phase4-design.md §3–5.
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';

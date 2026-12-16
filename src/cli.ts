@@ -334,7 +334,7 @@ try {
     // dream [--runner ollama|deepseek|claude|files] [--run id] [--force] [--limit n] | dream --consolidate (no LLM: approvals, synapses, hubs)
     const d = await import('./dream.ts');
     const opt = (k: string) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
-    const runner = opt('--runner') ?? process.env.MEMHUB_DREAM_RUNNER ?? (process.env.MEMHUB_CLAUDE_BIN ? 'claude' : 'ollama');
+    const runner = opt('--runner') ?? process.env.MEMHUB_DREAM_RUNNER ?? 'claude';
     if (!['ollama', 'deepseek', 'claude', 'files'].includes(runner)) throw new Error(`dream: unknown --runner ${runner}`);
     if (args.includes('--consolidate')) {
       await d.consolidate(db);

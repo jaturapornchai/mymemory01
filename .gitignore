@@ -20,3 +20,6 @@ web/public/graph.json
 
 # Claude Code per-user permissions
 .claude/settings.local.json
+
+/models/*.gguf
+/models/*.gguf.part

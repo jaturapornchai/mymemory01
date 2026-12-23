@@ -500,6 +500,16 @@ export function extractTargets(text: string): { consts: Set<string>; files: Set<
   return { consts, files };
 }
 
+/** Both notes give setting `name` the same one value: the newer note repeats it, so the older one is not out of date.
+ *  A value the newer note quotes as the replaced one ("แทนค่า X = 9", "เดิม X = 9") does not count. */
+export function sameSetting(newer: string, older: string, name: string): boolean {
+  const values = (text: string, current: boolean) => new Set([...text.matchAll(new RegExp(`\\b${name}\\b[\`'"]*\\s*=\\s*[\`'"]*(-?[\\w.]+)`, 'gi'))]
+    .map((m) => current && /แทน|เดิม|เลิก|ถอด|จาก/.test(text.slice(Math.max(0, m.index - 60), m.index).split(/[;()\n]/).at(-1)!)
+      ? null : m[1].replace(/_|\.$/g, '').toLowerCase()));
+  const a = values(newer, true), b = values(older, false);
+  return a.size === 1 && b.size === 1 && !a.has(null) && b.has([...a][0]);
+}
+
 export const hasOverrideProof = (text: string) =>
   /แทนที่|ยกเลิก(?:กติกา|กฎ|เพดาน|แนวทาง|เงื่อนไข|การใช้)?|เลิกใช้|ถอดออก|เปลี่ยน(?:กติกา|กฎ|ค่า|เงื่อนไข|จาก)|ปรับ\s+`?[A-Z0-9_]{4,}`?|\b(?:replaced?|supersede[ds]?|deprecated?|removed|dropped)\b|(?:OOS|backtest|forward\s+paper|walk-forward|replay)\b[^\n]{0,140}(?:ไม่ผ่าน|ตกหมด|พัง|ติดลบ|\b0\/\d+\b|t=[+-]?\d)/i.test(text);
 

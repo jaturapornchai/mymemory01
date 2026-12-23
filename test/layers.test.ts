@@ -53,6 +53,11 @@ before(async () => {
   // layers: 14 chats match both terms, the fact one → on score it sits in the curated slot (#2), not first
   for (let i = 0; i < 14; i++) await chat(`h${i}`, `heronport heronlog ${i}`);
   fact('Fh0000001', 'heronport note', '2026-09-20T00:00:00Z');
+  // settings: his newer note replaces some values and repeats another
+  fact('Fw0000001', 'quaillot ตั้ง `LOT_GUARD=False` ไว้', '2026-09-01T00:00:00Z');
+  fact('Fw0000002', 'quaillot ใช้ `LOT_GUARD=False`, `LOT_CAP = 50`; แทนค่า `LOT_STEP = 9` ที่เลิกใช้แล้ว', '2026-09-20T00:00:00Z', { source_uuids: ['obs:q'] });
+  fact('Fw0000003', 'quaillot ตั้ง `LOT_GUARD=False` กับ `LOT_CAP = 100`', '2026-09-01T00:00:00Z');
+  fact('Fw0000004', 'quaillot ตั้ง `LOT_STEP = 9`', '2026-09-01T00:00:00Z');
   // an OLD fact, its replacement, and a chat
   fact('Fo0000001', 'otterport 7001', '2026-09-01T00:00:00Z', { status: 'superseded', superseded_by: 'Fo0000002' });
   fact('Fo0000002', 'otterport 7002 now', '2026-09-20T00:00:00Z');
@@ -167,6 +172,15 @@ test('as_of: current path status, undated annotations, later aliases and pending
   assert.match((await flagsFor(db, items, [])).get('x')!.tags.join(' '), /STALE/);
 });
 
+test('settings: a newer note of his demotes an older value, not the same value repeated', async () => {
+  const q = await find('quaillot', { limit: 8 });
+  const by = (k: string) => q.find((x) => key(x) === k)!;
+  assert.equal(by('Fw0000001').layer, 'use', 'LOT_GUARD=False is still the current value');
+  assert.equal(by('Fw0000003').layer, 'old');
+  assert.match(hitLine(by('Fw0000003')), /อัปเดต\/แทนที่ LOT_CAP แล้ว/, 'names the setting that differs');
+  assert.equal(by('Fw0000004').layer, 'old', 'the newer note quotes this value as the one replaced');
+});
+
 test('deprecation: an older hit naming what a current fact of his says เลิกใช้ → ✗เลิกใช้; an AI-only one only warns', async () => {
   assert.deepEqual(deprecatedNames('zebrasite: โดเมน oldzebra.app เลิกใช้แล้ว ให้ใช้ newzebra.app เสมอ'), ['oldzebra.app']);
   assert.deepEqual(deprecatedNames('เลิกใช้ cache.grizzly.io แล้ว'), ['cache.grizzly.io']);
@@ -175,6 +189,10 @@ test('deprecation: an older hit naming what a current fact of his says เลิ
   assert.deepEqual(deprecatedNames('ไม่ใช้ 10.0.0.9:8080 แล้ว'), ['10.0.0.9:8080']);
   // a plain word names too much (one project's "เลิกใช้ mongodb" would ✗ every older hit naming it): not read
   assert.deepEqual(deprecatedNames('เลิกใช้ mongodb แล้ว ใช้ codex แทน claude, ปรับ 0.85 แทน'), []);
+  // แทน that closes its clause: the name after it belongs to the next one
+  assert.deepEqual(deprecatedNames('ให้ดูเงินเหลือแทน; แก้ `trader.py` เพิ่มเพดาน'), []);
+  assert.deepEqual(deprecatedNames('ใช้ `> /dev/null` แทน หรือเรียกผ่าน `cmd.exe /c`'), []);
+  assert.deepEqual(deprecatedNames('ใช้ใหม่ (แทน old.example) กับ next.example'), ['old.example']);
   const z = await find('zebrasite oldzebra.app', { limit: 8 });
   const by = (k: string) => z.find((x) => key(x) === k)!;
   assert.equal(key(z[0]), 'Fz0000001');

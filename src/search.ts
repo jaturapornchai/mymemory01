@@ -6,7 +6,7 @@
 import type pg from 'pg';
 import { embedQuery, toVec, type EmbedFallback } from './embed.ts';
 import { PRIVATE_TOOLS } from './guard.ts';
-import { activeAt, claim, extractTargets, factAt, hasOverrideProof, missingPaths } from './accuracy.ts';
+import { activeAt, claim, extractTargets, factAt, hasOverrideProof, missingPaths, sameSetting } from './accuracy.ts';
 import { catchAll, CMD_LINE, projectName, projectTree, sameTree } from './importer.ts';
 import { resolveProjectInput, slugKey } from './projects.ts';
 import { bigramQuery, normalize, queryTerms, words } from './thai.ts';
@@ -644,7 +644,7 @@ export async function layers(db: pg.Pool, hits: Hit[], query: string, currentPro
         if (his) { h.layer = 'old'; h.why = `น่าจะเลิกใช้: [${f.fid}] ${day(new Date(at))} บอกว่า ${name} เลิกใช้แล้ว`; }
         else h.why = `ตรวจก่อนใช้: [${f.fid}] ${day(new Date(at))} (AI-only) บอกว่า ${name} เลิกใช้แล้ว`;
       }
-    // Newer empirical proof / explicit override in the same project demotes older hit sharing the same config constant
+    // Newer empirical proof / explicit override in the same project demotes older hit sharing the same config constant, unless both give it the same value
     if (his && hasOverrideProof(f.text)) {
       const ft = extractTargets(f.text), fp = hitProject(f);
       if (ft.consts.size && fp) {
@@ -653,7 +653,7 @@ export async function layers(db: pg.Pool, hits: Hit[], query: string, currentPro
           const hp = hitProject(h);
           if (!hp || (!sameTree(fp, hp) && slugKey(projectName(fp)) !== slugKey(projectName(hp)))) continue;
           const ht = extractTargets(h.text);
-          const shared = [...ft.consts].find((c) => ht.consts.has(c));
+          const shared = [...ft.consts].find((c) => ht.consts.has(c) && !sameSetting(f.text, h.text, c));
           if (shared) { h.layer = 'old'; h.why = `น่าจะเลิกใช้: [${f.fid}] ${day(new Date(at))} อัปเดต/แทนที่ ${shared} แล้ว`; }
         }
       }
@@ -681,6 +681,7 @@ const NAME = /[a-z0-9][\w.:/-]*[a-z0-9]/gi;
 // Plain words were 150 of the 160 names read from 2,436 live facts (claude, mongodb, setup, cache…): "เลิกใช้ mongodb" in one
 // project would ✗ every older hit naming it (2026-10-18)
 const IDENT = /^(?:(?=[^.]*[a-z])[a-z0-9-]+(?:\.[a-z0-9-]+)+|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/i;
+const CLAUSE = /[;)]|\s(?:หรือ|และ|ส่วน)/; // "ใช้ A แทน; แก้ x.py": แทน closes its clause, x.py is not what A replaced
 /** What a fact says is no longer used: the name at "X เลิกใช้แล้ว" / "เลิกใช้ X" / "ไม่ใช้ X แล้ว" / "X ไม่ใช้แล้ว" / "ใช้ A แทน X" /
  *  "X deprecated" on the cue's own line (the token next to the cue), when it is an IDENT. Thai-only names are not read. */
 export function deprecatedNames(text: string): string[] {
@@ -692,7 +693,7 @@ export function deprecatedNames(text: string): string[] {
     for (const m of line.matchAll(/เลิกใช้|ไม่ใช้แล้ว|deprecated|แทน(?:ที่)?/gi)) {
       const before = names(line.slice(Math.max(0, m.index - 40), m.index)).at(-1), rest = line.slice(m.index + m[0].length);
       const next = /^\s*[`'"(]?([a-z0-9][\w.:/-]*[a-z0-9])/i.exec(rest)?.[1];
-      add(/^แทน/.test(m[0]) ? names(rest.slice(0, 40))[0] : /^ไม่ใช้แล้ว$/.test(m[0]) ? before : (next ?? before));
+      add(/^แทน/.test(m[0]) ? names(rest.slice(0, 40).split(CLAUSE)[0])[0] : /^ไม่ใช้แล้ว$/.test(m[0]) ? before : (next ?? before));
     }
   }
   return [...out];

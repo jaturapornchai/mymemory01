@@ -347,6 +347,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install-tasks.ps1 -Remove
 - **hourly** = `migrate` → `sync` → `code sync` → `publish` · **nightly** = `dream` → `dream --consolidate` → `daily` → `lint --fix` → `publish` (แต่ละขั้นล้มได้โดยขั้นถัดไปยังรัน ยกเว้น `migrate` ของ hourly: ล้ม = ข้ามทั้งชั่วโมงนั้น กันโค้ดใหม่รันบนตารางเก่า; hourly เปิด `ollama serve` ให้ก่อนถ้ายังไม่เปิด)
 - รันในชื่อผู้ใช้ปัจจุบัน เฉพาะตอนล็อกอินอยู่ ไม่ต้องเก็บรหัสผ่าน ไม่มีหน้าต่างเด้ง (ผ่าน `scripts\hidden.vbs`)
 - log อยู่ที่ `logs\hourly.log` และ `logs\nightly.log`
+- ขั้นที่ค้างเพราะ Docker/PostgreSQL ไม่ตอบจะหยุดตัวเองและเขียน log บอก (`MEMHUB_JOB_MINUTES` ใน `scripts\hourly.cmd` = 50 นาที, `scripts\nightly.cmd` = 110 นาทีต่อขั้น) รอบถัดไปจึงเริ่มได้ตามปกติ · ถ้าฐานข้อมูลไม่ตอบตอนเปิดแชต hook `SessionStart` จะแจ้งในแชตนั้น
 - `publish` ไม่ทำอะไรจนกว่าจะผูกโฟลเดอร์ `deploy\memory-hub-brain` กับโปรเจกต์ Vercel **ของเราเอง** (ยังไม่ผูก = log เขียน `publish: skipped` แล้วข้าม)
 - อยากมีเว็บสมองของตัวเอง (ต้องมี Vercel CLI + Chrome สำหรับภาพปก): `cd web; npm install; cd ..` → `mkdir deploy\memory-hub-brain` → `cd deploy\memory-hub-brain; vercel link; cd ..\..` (สร้างโปรเจกต์ใหม่ในบัญชีเรา) → `node src/cli.ts publish --build`
 

@@ -6,6 +6,12 @@ import { dirname, join } from 'node:path';
 const ROOT = join(import.meta.dirname, '..');
 const [cmd, ...args] = process.argv.slice(2);
 
+// Scheduled jobs only (hourly.cmd / nightly.cmd set it): a PG whose disk stalls accepts the connection and never answers, so the job
+// waits forever. Task Scheduler's time limit ends only the wscript wrapper: the orphan keeps logs\*.log open, and every later run
+// then fails at its first `>>` without a word. The job ends itself instead; the next run starts clean.
+const JOB_MINUTES = Number(process.env.MEMHUB_JOB_MINUTES);
+if (JOB_MINUTES > 0) setTimeout(() => { console.error(`${cmd}: no end after ${JOB_MINUTES} min, stopped (is Docker/PG answering?)`); process.exit(1); }, JOB_MINUTES * 60e3).unref();
+
 // health:<job> in state = last run ok / failed (+ redacted first line of the error): SessionStart warns when a job failed or
 // went stale (session-start.ts). Never fails the job; the job's exit code stays its own. A run skipped by a lock keeps the previous
 // row (a hung job holding the lock must still go stale); a sync with a failed source records jobErr.

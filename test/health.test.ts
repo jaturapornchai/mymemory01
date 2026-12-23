@@ -4,6 +4,7 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer, type AddressInfo } from 'node:net';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -208,4 +209,20 @@ test('a sync whose source failed or stopped (Google token refresh) counts as fai
   assert.equal(syncFailed({ codex: { copied: 1 }, google: { skipped: 'not logged in: node src/cli.ts google login' } }), false);
   assert.equal(syncFailed({ codex: { copied: 1 }, google: { messages: 3, stopped: 'token refresh failed: HTTP 400 invalid_grant' } }), true);
   assert.equal(syncFailed({ codex: 'failed: EPERM' }), true);
+});
+
+// 2026-12-23: the Docker disk stalled. PG took connections and answered nothing: the 18:17 sync waited 11 h, its open log file made
+// every later hourly run fail in silence, and no session was told that the memory was gone.
+test('a database that accepts but never answers: a scheduled job ends itself, SessionStart says so', async () => {
+  const mute = createServer(() => {}); // the kernel accepts, nobody replies
+  await new Promise<void>((ok) => mute.listen(0, '127.0.0.1', ok));
+  const env = { ...ENV, MEMHUB_PG_PORT: String((mute.address() as AddressInfo).port) };
+  try {
+    const job = spawnSync(process.execPath, ['--no-warnings', join(ROOT, 'src', 'cli.ts'), 'sync'], { env: { ...env, MEMHUB_JOB_MINUTES: '0.03' }, cwd: ROOT, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(job.status, 1, `signal ${job.signal}: ${job.stderr}`);
+    assert.match(job.stderr, /^sync: no end after 0\.03 min, stopped/m);
+    const hook = spawnSync(process.execPath, ['--no-warnings', join(ROOT, 'src', 'session-start.ts')],
+      { env, cwd: ROOT, encoding: 'utf8', timeout: 14_000, input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's-mute', cwd: ROOT }) });
+    assert.match(JSON.parse(hook.stdout).hookSpecificOutput.additionalContext, /ฐานข้อมูลไม่ตอบ/);
+  } finally { mute.close(); }
 });

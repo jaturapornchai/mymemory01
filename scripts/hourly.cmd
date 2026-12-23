@@ -1,6 +1,8 @@
 @echo off
 rem memory-hub hourly: archive+index new sessions/notes, then republish the anonymized brain if it changed
 cd /d "%~dp0.."
+rem a step stuck on a dead Docker/PG ends itself: a hung step keeps the log open and every later run fails on it unseen
+set MEMHUB_JOB_MINUTES=50
 if not exist logs mkdir logs
 echo === %date% %time% >> logs\hourly.log
 "C:\Program Files\nodejs\node.exe" -e "import('./src/embed.ts').then(m => m.ensureOllama())" >nul 2>&1

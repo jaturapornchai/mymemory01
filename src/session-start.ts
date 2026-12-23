@@ -73,6 +73,7 @@ function isCodexSubOrExec(session: string, ev: Record<string, any>): boolean {
   return false;
 }
 
+let asked = false; // the DB was queried: an error after this = memory-hub itself is down, and the reader must hear it
 try {
   // memory never goes to a non-Anthropic backend / a non-Claude app when MEMHUB_ANTHROPIC_ONLY=1 (same rule as mcp.ts)
   if (process.env.MEMORY_HUB_INTERNAL || offsiteBackend() || (process.env.MEMHUB_ANTHROPIC_ONLY === '1' && !/^claude/i.test(app))) process.exit(0);
@@ -83,6 +84,7 @@ try {
   const source = String(ev.source ?? ''); // Claude Code: startup | resume | clear | compact | fork
   if (ev.agent_id || (app === 'codex' && isCodexSubOrExec(session, ev))) process.exit(0); // subagent or headless codex exec
   const db = connect('ro');
+  asked = true;
   // resume: Claude Code keeps the earlier block in the transcript it reloads; compact: first compact re-briefs, repeated compacts within 10m skip
   if (session && (source === 'resume' || source === 'compact') && (await db.query(
     `SELECT 1 FROM injections WHERE session = $1 AND ($2 = 'resume' OR (source = 'compact' AND ts > now() - interval '10 minutes')) LIMIT 1`,
@@ -180,12 +182,15 @@ try {
     process.stdout.write(JSON.stringify({
       hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: out },
     }));
+    asked = false; // one JSON only: a later error must not print a second
     // what this chat was given, ids only (cli stats --injected): one local round trip after the reply; table missing → skipped
     await db.query(`INSERT INTO injections (client, project, session, ids, chars, source) VALUES ($1, $2, $3, $4, $5, $6)`,
       [app, project, session, [...(id?.fid ? [id.fid] : []), ...order.flatMap((group) => group.ids)], out.length, source || null]).catch(() => {});
   }
   await db.end();
 } catch {
-  // best-effort
+  // best-effort, but never silent: a PG stalled for 10 h looked the same as "no memory for this project"
+  if (asked) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart',
+    additionalContext: '[memory-hub] ฐานข้อมูลไม่ตอบ (แจ้งลุงจืดในคำตอบแรก): ความจำใช้ไม่ได้ตอนนี้ ตรวจ Docker/WSL และ container memhub-pg' } }));
 }
 // no process.exit here: on Windows, stdout to a pipe is async and would be cut off

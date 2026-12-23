@@ -11,7 +11,7 @@ import { connect } from './db.ts';
 import { warmUp, type EmbedFallback } from './embed.ts';
 import { offsiteBackend, PRIVATE_TOOLS, privateOk } from './guard.ts';
 import { canonicalProject, clean, normProject, projectName, resolveProjectChain } from './importer.ts';
-import { clearResolverCache, inferFactProject, resolveProjectInput } from './projects.ts';
+import { clearResolverCache, inferFactProject, isSelfProject, resolveProjectInput } from './projects.ts';
 import { redact } from './redact.ts';
 import { aliasRe, conflictPairs, factTexts, type Flags, flagsFor, identityOf, locations, nearFacts, userSaid } from './accuracy.ts';
 import { fmStr, inheritKind, isEdited, isGlobalFact, isHis, MEMORY_VAULT, noteFid, parseNote, saveNote } from './notes.ts';
@@ -517,7 +517,7 @@ server.registerTool(
     const repProjs = content && !explicitProj && global !== true
       ? [...new Set(replaces.map((x) => seen.get(x)?.project).filter(Boolean))] : [];
     const inheritedProj = repProjs.length === 1 ? repProjs[0] : '';
-    const useInheritedOverCwd = !!inheritedProj && (!rawCwdProj || (rawCwdProj.endsWith('/memoryhub') && !/\bmem(?:ory[-_]?)?hub\b/i.test(`${title ?? ''}\n${content ?? ''}`)));
+    const useInheritedOverCwd = !!inheritedProj && (!rawCwdProj || (isSelfProject(rawCwdProj) && !/\bmem(?:ory[-_]?)?hub\b/i.test(`${title ?? ''}\n${content ?? ''}`)));
     if (content) clearResolverCache();
     const inf = content
       ? await inferFactProject(db, content, { title, explicitProject: explicitProj, cwdProject: useInheritedOverCwd ? '' : rawCwdProj, inheritedProject: inheritedProj, global })

@@ -3,13 +3,13 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-const tmp = mkdtempSync(join(tmpdir(), 'memhub-acc-'));
+const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'mh-acctest-'))); // long path: an 8.3 name (PONNAT~1) must not change project resolution
 const SCHEMA = `memhub_acc_test_${process.pid}`;
 const ENV: Record<string, string> = { ...(process.env as Record<string, string>), MEMHUB_PG_SCHEMA: SCHEMA, MEMHUB_MEMORY_VAULT: join(tmp, 'vault'),
   MEMHUB_VAULTS: '', MEMHUB_NO_REINDEX: '1', MEMHUB_LIVE_DIR: join(tmp, 'live') };
@@ -17,13 +17,13 @@ for (const k of ['MEMORY_HUB_INTERNAL', 'MEMHUB_ANTHROPIC_ONLY', 'MEMHUB_PRIVATE
 Object.assign(process.env, ENV);
 const { connect, ROOT } = await import('../src/db.ts');
 const { normProject } = await import('../src/importer.ts');
-const { md5, noteFid, parseNote, renderNote, saveNote, sha, writeNote, MEMORY_VAULT } = await import('../src/notes.ts');
+const { md5, noteFid, parseNote, projectSlug, renderNote, saveNote, sha, writeNote, MEMORY_VAULT } = await import('../src/notes.ts');
 const { indexVault } = await import('../src/obsidian.ts');
 const { accuracyFlags, conflictPairs, missingPaths, polarity, saveFlags, userSaid } = await import('../src/accuracy.ts');
 const { importClaudeMemory, parseMemory } = await import('../src/claude-memory.ts');
 
 const db = connect('rw');
-const PROJECT = normProject(ROOT);
+const PROJECT = normProject(ROOT), REPO = PROJECT.split('/').at(-1)!, PROJECT_DIR = PROJECT.replace(/\//g, '\\'); // this checkout's project (memoryhub upstream; a worktree resolves to its main repo)
 const guard = async () => assert.equal((await db.query('SELECT current_schema() s')).rows[0].s, SCHEMA, 'scratch schema missing: refusing to write to public');
 const index = async () => { await guard(); await indexVault(db, MEMORY_VAULT); };
 const status = async (fid: string) => (await db.query(`SELECT s.status, f.superseded_by FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.fid = $1`, [fid])).rows[0];
@@ -52,7 +52,7 @@ function dreamRule(fid: string, body: string) {
     source_uuids: ['u-' + fid], run: 'r1', md5: md5(body) }, body);
 }
 
-const ID_TEXT = 'acctest: โปรเจกต์ D:\\memoryhub (ระบบทดสอบ acctestsys) ไม่เกี่ยวข้องกับ BC Account โดยสิ้นเชิง อ้างอิง D:\\sml เท่านั้น';
+const ID_TEXT = `acctest: โปรเจกต์ ${PROJECT_DIR} (ระบบทดสอบ acctestsys) ไม่เกี่ยวข้องกับ BC Account โดยสิ้นเชิง อ้างอิง D:\\sml เท่านั้น`;
 const WRONG = 'Fd0d0d0d0';
 let ID = '';
 let c: Awaited<ReturnType<typeof mcp>>;
@@ -174,7 +174,7 @@ test('memory_search "X อยู่ที่ไหน": the path tool calls / no
 
 test('memory_save: wrong parameter name → the real names; a near-duplicate waits for confirm_new', async () => {
   assert.match(await c.call('memory_save', { text: 'x' }), /memory_save takes content \(the text to remember — not text/);
-  const again = 'acctest: โปรเจกต์ D:\\memoryhub (ระบบทดสอบ acctestsys) ไม่เกี่ยวข้องกับ BC Account โดยสิ้นเชิง อ้างอิง D:\\sml เท่านั้นนะ';
+  const again = `${ID_TEXT}นะ`;
   const r = await c.call('memory_save', { content: again, global: true });
   assert.match(r, new RegExp(`^ยังไม่บันทึก[^]*คล้าย \\[${ID}\\]`), r);
   await index();
@@ -182,7 +182,7 @@ test('memory_save: wrong parameter name → the real names; a near-duplicate wai
 });
 
 test('memory_save: a new fact that contradicts a current one is flagged CONFLICT at once, both ways', async () => {
-  const t = 'acctestsync: POS ของ memoryhub ส่งยอดเข้า BC Account ทุกชั่วโมง';
+  const t = `acctestsync: POS ของ ${REPO.toLowerCase()} ส่งยอดเข้า BC Account ทุกชั่วโมง`;
   const r = await c.call('memory_save', { content: t, confirm_new: true });
   assert.match(r, new RegExp(`⚠ CONFLICT: ขัดกับ \\[${ID}\\] เรื่อง bc`), r);
   const st = (await db.query(`SELECT k, v FROM state WHERE k = ANY($1)`, [[`conflict:${noteFid(t)}`, `conflict:${ID}`]])).rows;
@@ -206,7 +206,7 @@ test('memory_save user_quote: his words not in his chat → review as before; fo
   await index();
   assert.deepEqual(await status(WRONG), { status: 'superseded', superseded_by: noteFid(fixed) });
   assert.equal((await status(noteFid(fixed))).status, 'active', 'its own pending copy activated');
-  const dir = join(MEMORY_VAULT, 'facts', 'memoryhub'), file = readdirSync(dir).find((f) => f.startsWith(noteFid(fixed)))!;
+  const dir = join(MEMORY_VAULT, 'facts', projectSlug(PROJECT)), file = readdirSync(dir).find((f) => f.startsWith(noteFid(fixed)))!;
   const fm = parseNote(readFileSync(join(dir, file), 'utf8')).fm;
   assert.equal(fm.user_quote, 'PROJECT นี้ไม่เกี่ยวกับ BC นะ');
 });

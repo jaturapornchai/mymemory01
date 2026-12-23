@@ -25,6 +25,7 @@ export type BrainEvent = [t: number, node: string, kind: EventKind, n: number];
 export type Brain = {
   v: 1;
   mode: 'public' | 'local';
+  viewer?: 'owner' | 'visitor';
   at: number;
   stats: Record<string, number>;
   nodes: BrainNode[];

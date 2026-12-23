@@ -1,11 +1,12 @@
-// Local viewer only (`brain-serve` on 127.0.0.1): what each MCP call did, from /live.json, and one traced search from
+// Local viewer and anonymous open viewer (`brain-serve` on 127.0.0.1): what each MCP call did, from /live.json, and one traced search from
 // /search (src/brain-live.ts). The public static site has neither endpoint and never asks for them. No React, no three.
+import { ownerView, viewerFetch } from './viewer.ts';
 import type { BrainEvent } from './brain.ts';
 
 export type HitType = 'rule' | 'fact' | 'chat' | 'note' | 'github' | 'daily' | 'private';
 export type LiveHit = { type: HitType; node: string | null };
 /** One real MCP request from an AI app. `query` null = a private source was touched: never shown. */
-export type LiveCall = { t: number; kind: string; client: string | null; project: string | null; query: string | null; ms: number | null; hits: LiveHit[] };
+export type LiveCall = { count?: number; t: number; kind: string; client: string | null; project: string | null; query: string | null; ms: number | null; hits: LiveHit[] };
 export type Stages = { embed?: number; keyword?: number; vector?: number; synapse?: number; other?: number };
 export type TraceHit = { type: HitType; node: string | null; label: string };
 /** a candidate's rank in each leg of the search (null = that leg did not find it) and its cosine to the question */
@@ -36,7 +37,7 @@ export type Explain = {
 export type Trace = { q: string; ms: number; semantic: boolean; unfamiliar: boolean; stages: Stages; hits: TraceHit[]; explain?: Explain };
 
 export const HIT_TYPES: readonly HitType[] = ['rule', 'fact', 'chat', 'note', 'github', 'daily', 'private'];
-const MAX_CALLS = 40; // the ticker's history
+const MAX_CALLS = 64; // the ticker's history
 const POLL_MS = 1000;
 const FIRST_LOOKBACK_MS = 90_000; // first poll: the ticker starts with the last minute and a half (shown, never fired)
 const FRESH_MS = 8000; // a call older than this on arrival (tab was hidden, first poll) is history: no light
@@ -57,6 +58,23 @@ function toCall(x: unknown): LiveCall | null {
     if (isHitType(r.type)) hits.push({ type: r.type, node: str(r.node) });
   }
   return { t, kind: o.kind, client: str(o.client), project: str(o.project), query: str(o.query), ms: num(o.ms), hits };
+}
+
+export const ACTIVITY = { search: 'ค้นหาความจำ', get: 'เปิดอ่านความจำ', related: 'เชื่อมโยงความจำ', sync: 'ซิงก์สำเร็จ' } as const;
+export type ActivityKind = keyof typeof ACTIVITY;
+export const isActivity = (k: string): k is ActivityKind => Object.hasOwn(ACTIVITY, k);
+
+// Do not spread a server object into the ticker. Only the three public fields cross this boundary.
+export function activityCalls(input: unknown, now: number): LiveCall[] {
+  if (!Array.isArray(input)) return [];
+  const out: LiveCall[] = [];
+  for (const row of input.slice(-48)) {
+    if (!row || typeof row.kind !== 'string' || !isActivity(row.kind)) continue;
+    if (!Number.isSafeInteger(row.t) || row.t % 1000 || row.t > now || now - row.t > 15_000) continue;
+    if (!Number.isSafeInteger(row.count) || row.count < 1) continue;
+    out.push({ t: row.t, kind: row.kind, count: row.count, client: null, project: null, query: null, ms: null, hits: [] });
+  }
+  return out;
 }
 
 /** Light for the 3D map: one event per distinct node a call hit, counted by hits (private hits have no node). */
@@ -119,18 +137,18 @@ export class LiveFeed {
 
   private async poll() {
     const after = this.after || Date.now() - FIRST_LOOKBACK_MS;
-    const r = await fetch(`live.json?after=${Math.floor(after)}`, { cache: 'no-store' });
+    const r = await viewerFetch(`live.json?after=${Math.floor(after)}`);
     if (!r.ok) throw new Error(`live.json: ${r.status}`);
     const j: unknown = await r.json();
     const o = (j ?? {}) as Record<string, unknown>;
     const now = num(o.now);
     if (now === null || !Array.isArray(o.calls)) throw new Error('live.json: not a live export');
-    if (this.stopped) return;
+    if (this.stopped || document.hidden) return;
     this.after = now - OVERLAP_MS;
     const first = this.first;
     this.first = false;
-    for (const x of o.calls) {
-      const c = toCall(x);
+    const calls = Array.isArray(o.activity) ? activityCalls(o.activity, now) : [...o.calls.map(toCall), ...activityCalls(o.sync, now)];
+    for (const c of calls) {
       const key = c && `${c.t}|${c.kind}`;
       if (!c || !key || this.seen.has(key)) continue;
       this.seen.add(key);
@@ -150,7 +168,9 @@ export class LiveFeed {
 
 /** One real search, not logged (no effect on the memory's usage statistics). Throws on any failure, or after 15 s. */
 export async function runSearch(q: string): Promise<Trace> {
-  const r = await fetch(`search?q=${encodeURIComponent(q)}`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
+  const signal = AbortSignal.timeout(15_000);
+  const r = ownerView() ? await viewerFetch('search', { method: 'POST', body: q, signal })
+    : await viewerFetch(`search?q=${encodeURIComponent(q)}`, { signal });
   if (!r.ok) throw new Error(r.status === 422 ? 'secret' : r.status === 429 ? 'busy' : `search: ${r.status}`); // brain-serve --share
   const o = (await r.json()) as Record<string, unknown>;
   const st = (o.stages ?? {}) as Record<string, unknown>;

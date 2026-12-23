@@ -17,6 +17,7 @@ const REPLAY_DAYS = 150;
  * Nodes are replaced (never mutated) when a field changes, so `node !== previous` is a valid change test.
  */
 export class BrainStore {
+  viewer: Brain['viewer'];
   mode: Brain['mode'] = 'public';
   at = 0;
   stats: Record<string, number> = {};
@@ -101,6 +102,7 @@ export class BrainStore {
     if (b.dream) this.dream = b.dream;
     if (b.model) this.model = b.model;
     this.mode = b.mode;
+    this.viewer = b.viewer;
     this.at = Math.max(this.at, b.at);
     if (dirty) {
       this.rev++;

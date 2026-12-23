@@ -15,6 +15,7 @@ const ollama = createServer((req, res) => { req.resume(); res.end(JSON.stringify
 await new Promise<void>((r) => ollama.listen(0, '127.0.0.1', r));
 process.env.OLLAMA_URL = `http://127.0.0.1:${(ollama.address() as AddressInfo).port}`;
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 process.env.MEMHUB_MEMORY_VAULT = join(tmp, 'vault');
 process.env.MEMHUB_VAULTS = '';
 process.env.MEMHUB_NO_REINDEX = '1';

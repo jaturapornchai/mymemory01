@@ -1,28 +1,28 @@
-// Local embeddings via Ollama (never a remote API: embeddings can be inverted back to text).
+// Local embeddings via llama.cpp or Ollama (never a remote API: embeddings can be inverted back to text).
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type pg from 'pg';
 
-const OLLAMA = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
+// OLLAMA_URL is the legacy setting for either backend’s local /api/embed endpoint.
+const EMBED_URL = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
 export const EMBED_MODEL = process.env.MEMHUB_EMBED_MODEL ?? 'bge-m3';
 // Chunks/s for bulk backfill: each chunk costs Ollama ~3 loopback sockets that sit in TIME_WAIT for 2 min, and above ~40/s
 // the machine-wide ephemeral port range runs out (every app's outbound connections fail).
 const RATE = Number(process.env.MEMHUB_EMBED_RATE) || 10;
-const KEEP_ALIVE = '2h'; // ~0.7 GB VRAM while loaded; a cold load costs seconds on the first query
+const KEEP_ALIVE = '2h'; // Ollama option; the llama.cpp workers stay resident
 
-/** Start `ollama serve` in the background if `url/api/ps` is unreachable, then wait up to ~3 s for it to listen. */
-export async function ensureOllama(url = OLLAMA, start?: () => void): Promise<boolean> {
+/** Start the configured local embedding service if /api/ps is unreachable, then poll for readiness. */
+export async function ensureEmbeddingService(url = EMBED_URL, start?: () => void): Promise<boolean> {
   const ping = () => fetch(`${url}/api/ps`, { signal: AbortSignal.timeout(400) }).then((r) => r.ok, () => false);
   if (await ping()) return true;
   try {
     if (start) start();
     else {
-      // Windows: a detached (console-less) ollama makes every runner it spawns (llama-server.exe) open its own terminal
-      // window, so start it inside a hidden console instead (hidden.vbs = WScript Run ..., 0) that the runners inherit.
+      // Windows: launch the bridge and its workers inside one inherited hidden console.
       const script = (f: string) => fileURLToPath(new URL(`../scripts/${f}`, import.meta.url));
       const [cmd, args]: [string, string[]] = process.platform === 'win32'
-        ? ['wscript.exe', [script('hidden.vbs'), script('ollama-serve.cmd')]]
+        ? ['wscript.exe', [script('hidden.vbs'), script('embedding-serve.cmd')]]
         : ['ollama', ['serve']];
       const p = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
       p.on('error', () => {});
@@ -37,7 +37,7 @@ export async function ensureOllama(url = OLLAMA, start?: () => void): Promise<bo
 }
 
 export async function embed(texts: string[], timeoutMs = 120_000, cancel?: AbortSignal): Promise<number[][]> {
-  const r = await fetch(`${OLLAMA}/api/embed`, {
+  const r = await fetch(`${EMBED_URL}/api/embed`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     // truncate:false → error instead of silently embedding a cut text; bge-m3 context is 8K
@@ -45,7 +45,7 @@ export async function embed(texts: string[], timeoutMs = 120_000, cancel?: Abort
     signal: cancel ? AbortSignal.any([AbortSignal.timeout(timeoutMs), cancel]) : AbortSignal.timeout(timeoutMs),
   });
   const j: any = await r.json();
-  if (!r.ok || !Array.isArray(j.embeddings)) throw new Error(`ollama embed: ${j.error ?? r.status}`);
+  if (!r.ok || !Array.isArray(j.embeddings)) throw new Error(`embedding service: ${j.error ?? r.status}`);
   return j.embeddings;
 }
 
@@ -65,7 +65,13 @@ const inFlight = new Map<string, Promise<QueryEmbedding>>();
 /** A busy resident model should not accumulate late queries. A cold load must continue even if we stop waiting. */
 async function queryEmbedding(text: string, waitMs: number): Promise<QueryEmbedding> {
   const busy = new AbortController();
-  const pending = embed([text], 60_000, busy.signal).then<QueryEmbedding, QueryEmbedding>(
+  const request = () => embed([text], 60_000, busy.signal);
+  // A brief loopback disconnect can recover within the existing search budget.
+  const pending = request().catch(async (error) => {
+    if (!(error instanceof TypeError) || !error.cause || busy.signal.aborted || waitMs <= 80) throw error;
+    await sleep(80, undefined, { signal: busy.signal });
+    return request();
+  }).then<QueryEmbedding, QueryEmbedding>(
     ([vec]) => vec?.length ? { vec } : { vec: null, reason: 'embed_error' },
     (e) => ({ vec: null, reason: e instanceof TypeError ? 'unavailable' : 'embed_error' }));
   const quick = await Promise.race([pending, wait(waitMs, undefined)]);
@@ -105,10 +111,10 @@ export async function embedQuery(text: string, waitMs: number, useCache = false,
   return result.vec;
 }
 
-/** Is the embed model loaded in Ollama? Unknown (error/slow) → true, i.e. don't wait. */
+/** Is the embed model loaded by the embedding service? Unknown (error/slow) → true, i.e. don't wait. */
 async function resident(): Promise<boolean> {
   try {
-    const j: any = await (await fetch(`${OLLAMA}/api/ps`, { signal: AbortSignal.timeout(200) })).json();
+    const j: any = await (await fetch(`${EMBED_URL}/api/ps`, { signal: AbortSignal.timeout(200) })).json();
     return j.models.some((m: { name: string }) => m.name.replace(/:latest$/, '') === EMBED_MODEL.replace(/:latest$/, ''));
   } catch { return true; }
 }
@@ -116,7 +122,7 @@ async function resident(): Promise<boolean> {
 /** Fire-and-forget model load so the first real query doesn't pay the cold start. */
 export function warmUp() {
   embed(['warm-up'], 60_000).catch(async () => {
-    if (!process.env.OLLAMA_URL && !process.env.MEMORY_HUB_INTERNAL && await ensureOllama()) embed(['warm-up'], 60_000).catch(() => {});
+    if (!process.env.OLLAMA_URL && !process.env.MEMORY_HUB_INTERNAL && await ensureEmbeddingService()) embed(['warm-up'], 60_000).catch(() => {});
   });
 }
 
@@ -139,7 +145,7 @@ export async function backfill(db: pg.Pool, batch = 8, log = console.log) {
       try { vecs = await embed(inputs); break; }
       catch (e) {
         const msg = String(e);
-        if (tries === 1 && /fetch failed|ECONNREFUSED/i.test(msg) && !process.env.OLLAMA_URL && !process.env.MEMORY_HUB_INTERNAL && await ensureOllama()) continue;
+        if (tries === 1 && /fetch failed|ECONNREFUSED/i.test(msg) && !process.env.OLLAMA_URL && !process.env.MEMORY_HUB_INTERNAL && await ensureEmbeddingService()) continue;
         // One chunk over bge-m3's 8K-token context must not stall all remaining chunks forever: embed item-by-item, trimming only the oversized item
         if (/context length|too long|exceeds|input length|max.*token/i.test(msg)) {
           vecs = [];

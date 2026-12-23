@@ -10,8 +10,12 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'memhub-acc-'));
+// TEMP may be inside a checkout. Model each fixture as its own repo, not the parent checkout.
+const roots = ['', 'relmain', 'relother', 'proj-alpha', 'proj-kms', 'googleads', 'bcaiwebsite'].map(d => join(tmp, d));
+for (const root of roots) mkdirSync(join(root, '.git'), { recursive: true });
+process.env.MEMHUB_PROJECT_ROOTS = roots.join(',');
 const SCHEMA = `memhub_acc_test_${process.pid}`;
-const ENV: Record<string, string> = { ...(process.env as Record<string, string>), MEMHUB_PG_SCHEMA: SCHEMA, MEMHUB_MEMORY_VAULT: join(tmp, 'vault'),
+const ENV: Record<string, string> = { ...(process.env as Record<string, string>), MEMHUB_PG_SCHEMA: SCHEMA, MEMHUB_RERANK_URL: '', MEMHUB_MEMORY_VAULT: join(tmp, 'vault'),
   MEMHUB_VAULTS: '', MEMHUB_NO_REINDEX: '1', MEMHUB_LIVE_DIR: join(tmp, 'live') };
 for (const k of ['MEMORY_HUB_INTERNAL', 'MEMHUB_ANTHROPIC_ONLY', 'MEMHUB_PRIVATE_SOURCES', 'ANTHROPIC_BASE_URL']) delete ENV[k];
 Object.assign(process.env, ENV);
@@ -93,6 +97,40 @@ test('polarity: negation cues, "ทุกอย่าง" is not one, history cl
   assert.deepEqual(conflictPairs([a, { ...b, project: 'd:/other' }]), [], 'another project');
 });
 
+test('conflicts require the same service, version and actual assertion', () => {
+  const conflicts = (a: string, b: string) => conflictPairs([
+    { fid: 'Fa', project: 'd:/probe', kind: 'rule', text: a },
+    { fid: 'Fb', project: 'd:/probe', kind: 'decision', text: b },
+  ]).length;
+  assert.equal(conflicts('ไม่ใช้ Ollama แล้ว', 'Ollama Cloud และ DeepSeek ยังเลือกได้'), 0);
+  assert.equal(conflicts('ไม่ใช้ Ollama แล้ว', 'PC has no Ollama (never reinstall)'), 0);
+  assert.equal(conflicts('ไม่ได้ใช้ Ollama แล้ว', 'Ollama app now autostarts'), 1);
+  assert.equal(conflicts('ไม่เกี่ยวกับ BC 5.5', 'เอกสาร BC Ai Account'), 0);
+  assert.equal(conflicts('ไม่เกี่ยวกับ BC 5.5', 'ตรวจตาม BC 5.5'), 1);
+  assert.equal(conflicts('ห้าม deploy Production', 'Production ไม่ได้แตะ'), 0);
+  assert.equal(conflicts('ห้าม deploy Production', 'ให้ Deploy ขึ้นเว็บ Production'), 1);
+  assert.equal(conflicts('ไม่พึ่ง Spot', 'สถิติ Spot 15m'), 0);
+  assert.equal(conflicts('ไม่ใช้ Redis', 'cache ใช้ Redis 7.2'), 1);
+  assert.equal(conflicts('เลิกใช้ EngineX', 'ใช้ได้จริงคือ EngineX 2.0 และ EngineX 2.0 Fast'), 0);
+  assert.equal(conflicts('ห้าม deploy ขึ้น DataHost', 'DataHost (prod) — ต้องรอคำสั่ง explicit'), 0);
+  assert.equal(conflicts('ห้าม deploy ขึ้น DataHost', 'deploy ขึ้น DataHost ได้ทันที'), 1);
+  assert.equal(conflicts('ไม่ใช้ Redis Cloud', 'cache ใช้ Redis Cloud'), 1);
+  assert.equal(conflicts('ใช้ Claude แทน Ollama Cloud', 'ตอนนี้ใช้ Ollama Cloud'), 1);
+  const hourly = 'ทำทุก 1 ชม. (นาทีที่ :10) auto deploy';
+  assert.equal(conflicts(hourly, 'รอบ :10 ทุกชั่วโมง ห้ามรัน `./deploy.sh`'), 1);
+  assert.equal(conflicts(hourly, 'รายชั่วโมง นาที :12 ห้ามรัน `./deploy.sh`'), 0);
+  assert.equal(conflicts(hourly, 'รอบ :10 ทุกชั่วโมง ห้ามแก้ deploy.sh'), 0);
+  assert.equal(conflicts(hourly, 'เคยห้ามรัน deploy.sh ทุกชั่วโมง'), 0);
+  const ended = 'ส่วนที่ให้ปรับและ deploy อัตโนมัติทุก 1 ชม. ยกเลิกแล้ว';
+  assert.equal(conflicts(ended, 'รอบ :10 ทุกชั่วโมง ห้ามรัน `./deploy.sh`'), 0); // both say no
+  assert.equal(conflicts(ended, hourly), 1);
+  assert.equal(conflicts('deploy อัตโนมัติทุก 1 ชม. ห้ามยกเลิกแล้วลืม', 'รอบ :10 ทุกชั่วโมง ห้ามรัน `./deploy.sh`'), 1);
+  const runner = 'dream กำหนด MEMHUB_DREAM_RUNNER=claude เปลี่ยนจาก ollama เป็น claude แล้ว';
+  assert.equal(conflicts(runner, 'nightly (Ollama cloud since 2026-11-24)'), 1);
+  assert.equal(conflicts(runner, 'dream (ตอนนี้ใช้ Ollama Cloud)'), 1);
+  assert.equal(conflicts(runner, 'ไม่ใช้ Ollama แล้ว'), 0);
+});
+
 test('missingPaths: an absolute path gone, a relative one under the project root gone; existing ones and URLs pass', () => {
   mkdirSync(join(tmp, 'docs'), { recursive: true });
   writeFileSync(join(tmp, 'docs', 'a.md'), '');
@@ -142,13 +180,26 @@ test('missingPaths: an exe at the end of an existing absolute path with spaces i
   assert.deepEqual(missingPaths(`run ${join(bin, 'MyApp4.exe')} --x, not GoneApp.exe`, normProject(proj)), ['GoneApp.exe']);
 });
 
-test('SessionStart: the identity fact is line 1 (not one of the 5 rules), then the BC/CHAMP warning; the wrong rule carries its flags', async () => {
+test('SessionStart shows references, not actionable instructions, for a disputed identity and rule', async () => {
   const lines = (await sessionStart()).split('\n');
-  assert.match(lines[0], new RegExp(`^\\[memory-hub\\] ตัวตนโปรเจกต์นี้ \\[${ID}\\]: acctest: โปรเจกต์`));
-  assert.match(lines[1], /^⚠ กฎกลางส่วน BC\/CHAMP .* ไม่ใช้กับ project นี้ — อ้างอิง D:\\sml แทน$/);
-  const wrong = lines.find((l) => l.includes(WRONG)) ?? '';
+  assert.match(lines[0], new RegExp('ตัวตนโปรเจกต์นี้ .*⚠CONFLICT.*' + WRONG));
+  assert.doesNotMatch(lines[0], /acctest: โปรเจกต์/);
+  assert.doesNotMatch(lines.join('\n'), /กฎกลางส่วน BC\/CHAMP/);
+  const wrong = lines.find((l) => l.startsWith(`- [${WRONG}]`)) ?? '';
+  assert.doesNotMatch(wrong, /acctestpos/, 'do not inject disputed instructions as rules');
   assert.match(wrong, new RegExp(`⚠CONFLICT ↔ \\[${ID}\\] \\(bc\\)`), wrong);
   assert.equal(lines.filter((l) => l.includes(ID)).length, 2, 'not repeated among the rules (line 1 + the conflict tag)');
+});
+
+test('SessionStart restores the identity and its boundary when the conflicting rule is retired', async () => {
+  await guard();
+  const setStatus = (s: string) => db.query('UPDATE sources SET status = $1 WHERE id = (SELECT source_id FROM facts WHERE fid = $2)', [s, WRONG]);
+  await setStatus('superseded');
+  try {
+    const lines = (await sessionStart()).split('\n');
+    assert.match(lines[0], /ตัวตนโปรเจกต์นี้ .*acctest: โปรเจกต์/);
+    assert.match(lines[1], /^⚠ กฎกลางส่วน BC\/CHAMP .* ไม่ใช้กับ project นี้ — อ้างอิง D:\\sml แทน$/);
+  } finally { await setStatus('active'); }
 });
 
 test('memory_search: an old name in the query puts the identity fact first; old hits get the alias note and the conflict pair', async () => {

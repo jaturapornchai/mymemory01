@@ -8,13 +8,14 @@ import { join } from 'node:path';
 
 const SCHEMA = `memhub_brainlive_test_${process.pid}`;
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 process.env.MEMORY_HUB_INTERNAL = '1';
 // the two searches compared below each embed the query; under a full-suite load one could miss the 300 ms wait, go keyword-only and rank differently
 process.env.MEMHUB_EMBED_WAIT_MS = '10000';
 const { connect, ROOT } = await import('../src/db.ts');
 const { store } = await import('../src/importer.ts');
 const { search } = await import('../src/search.ts');
-const { tracer } = await import('../src/brain-live.ts');
+const { tracer, activityStream } = await import('../src/brain-live.ts');
 
 const db = connect('rw'), tdb = connect('rw'); // tracer() wraps its pool's query once: it gets a pool of its own
 const guard = async () => assert.equal((await db.query('SELECT current_schema() s')).rows[0].s, SCHEMA, 'scratch schema missing: refusing to write to public');
@@ -95,4 +96,62 @@ test('the Claude-only source is nowhere in the result (control: it is a candidat
 test('vector leg: top-1 cosine = signal.cos1 (4 dp)', (t) => {
   if (!res.semantic) return t.skip('embedder (Ollama) not reachable: the vector leg is off');
   assert.equal(res.explain.vec.top[0].cos, Math.round(res.explain.signal!.cos1! * 1e4) / 1e4);
+});
+
+test('open activity counts a multi-hit request once and excludes mixed private results', async () => {
+  await guard();
+  await db.query(`
+    INSERT INTO access_log (ts,kind,chunk_id,turn_uuid)
+    SELECT date_trunc('second',now()) - interval '2 seconds' + dt, 'search', chunk, uuid
+    FROM (VALUES (interval '0 ms',$1::text,'a-0'), (interval '0 ms',$2::text,'b-0'),
+      (interval '1 ms',$1::text,'a-0'), (interval '1 ms',$3::text,'p-0')) v(dt,chunk,uuid)`,
+    [ids.a.chunk, ids.b.chunk, ids.p.chunk]);
+  const rows = await activityStream(db).recent();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].t % 1000, 0);
+  assert.deepEqual(rows[0], { t: rows[0].t, kind: 'search', count: 1 });
+});
+
+test('an empty project has a visible label only in the owner graph', async () => {
+  await guard();
+  const { buildBrain } = await import('../src/brain.ts');
+  await put('empty', 'codex', 'main', 'bl-empty', '', ['A session without a project name']);
+  const local = await buildBrain(db, 'local');
+  assert.equal(local.nodes.find(n => n.id === 'project:')?.label, 'ไม่ระบุโปรเจกต์');
+  const visitor = await buildBrain(db, 'public');
+  assert.ok(visitor.nodes.filter(n => n.type === 'project').every(n => /^[PV]\d+$/.test(n.label ?? '')));
+});
+
+test('owner reads complete local material, including hidden chat, without opening Google sources', async () => {
+  await guard();
+  const { buildBrain } = await import('../src/brain.ts');
+  const { ownerTurns } = await import('../src/brain-live.ts');
+  const phrase = 'archiveownerscope ' + 'อ่านบทสนทนาฉบับเต็ม '.repeat(32) + 'endofturn';
+  await put('long', 'codex', 'main', 'bl-full', 'd:/brainlive', [phrase]);
+  await db.query("UPDATE sources SET hide_as='google' WHERE id=$1", [ids.long.source]);
+  const node = 'source:' + ids.long.source;
+  const graph = await buildBrain(db, 'local', undefined, true);
+  assert.equal(graph.nodes.find(n => n.id === node)?.label, phrase);
+  assert.ok(!graph.nodes.some(n => n.id === 'source:' + ids.p.source));
+  const data = await ownerTurns(db, { node });
+  assert.equal(data?.turns[0].text, phrase);
+  assert.equal(await ownerTurns(db, { node: 'source:' + ids.p.source }), null);
+  assert.equal(await ownerTurns(db, { node: 'source:0' }), null);
+  assert.equal(await ownerTurns(db, { node, after: ['bad', 1] }), null);
+  const bulk = Array.from({ length: 33 }, (_, i) => 'full transcript ' + i);
+  await db.query(`INSERT INTO turns (uuid,source_id,seq,session_id,role,text_redacted)
+    SELECT 'batch-' || i, $1, i, 'bl-full', 'assistant', body FROM unnest($2::text[]) WITH ORDINALITY AS v(body,i)`, [ids.long.source, bulk]);
+  const first = await ownerTurns(db, { node });
+  const second = await ownerTurns(db, { node, after: first?.next });
+  assert.equal(second?.next, null);
+  assert.deepEqual([...(first?.turns ?? []), ...(second?.turns ?? [])].map(t => t.text), [phrase, ...bulk]);
+  const normal = await search(db, 'archiveownerscope', { semantic: false });
+  assert.ok(!normal.hits.some(h => h.id === ids.long.chunk));
+  const result = await tracer(db)('archiveownerscope', id => 'source:' + id, true);
+  const stored = (await db.query('SELECT text FROM chunks WHERE id=$1', [ids.long.chunk])).rows[0].text;
+  const owner = await search(db, 'archiveownerscope', { semantic: false }, true);
+  assert.ok(owner.hits.some(h => h.id === ids.long.chunk));
+  assert.ok(stored.length > 160);
+  assert.ok(result.explain.rows.some(h => h.node === node && h.label.endsWith(stored)));
+  assert.ok(!JSON.stringify(result).includes(MARK));
 });

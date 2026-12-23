@@ -1,5 +1,4 @@
-// Local viewer only (brain-serve on 127.0.0.1, never published): what each MCP call did, for the brain view's neural
-// light. Queries are ลุงจืด's own words; a call that touched a Claude-only (Google) source shows no query and no node.
+// Only the local viewer receives per-call details. The open viewer uses activityStream.
 import type pg from 'pg';
 import { PRIVATE_TOOLS } from './guard.ts';
 import { HIDDEN, hiddenNameMask, search, unfamiliar } from './search.ts';
@@ -8,6 +7,61 @@ import { associate } from './synapse.ts';
 export type HitType = 'rule' | 'fact' | 'chat' | 'note' | 'github' | 'daily' | 'private';
 export type LiveHit = { type: HitType; node: string | null; label?: string };
 export type LiveCall = { t: number; kind: string; client: string | null; project: string | null; query: string | null; ms: number | null; hits: LiveHit[] };
+
+// The open viewer gets complete one-second buckets only. Never load text, identities or node IDs.
+export function activityStream(db: pg.Pool) {
+  let cached: { until: number; data: Promise<{ t: number; kind: string; count: number }[]> } | undefined;
+
+  async function read(until: number) {
+    const since = until - 12_000;
+    const result = await db.query(`
+      WITH requests AS (
+        SELECT a.ts, a.kind FROM access_log a
+        LEFT JOIN turns u ON u.uuid = a.turn_uuid LEFT JOIN sources s ON s.id = u.source_id
+        WHERE a.ts >= $1 AND a.ts < $2 AND a.kind IN ('search','get','related')
+        GROUP BY a.ts, a.kind
+        HAVING bool_and(a.chunk_id IS NULL OR (s.id IS NOT NULL AND coalesce(s.hide_as,s.tool) <> ALL($3::text[]))))
+      SELECT floor(extract(epoch FROM ts)) * 1000 AS t, kind, count(*)::int AS n
+      FROM requests GROUP BY 1,2
+      UNION ALL
+      SELECT floor(extract(epoch FROM (v->>'at')::timestamptz))*1000, 'sync', 1
+      FROM state WHERE k='health:sync' AND v->>'ok'='true'
+        AND (v->>'at')::timestamptz >= $1 AND (v->>'at')::timestamptz < $2`,
+      [new Date(since), new Date(until), [...PRIVATE_TOOLS]]);
+    const rows = result.rows.map(r => ({ t: Number(r.t), kind: String(r.kind), count: Number(r.n) }));
+    return rows.sort((a, b) => a.t - b.t);
+  }
+  return {
+    recent() {
+      const until = Math.floor(Date.now() / 1000) * 1000;
+      if (cached?.until !== until) cached = { until, data: read(until) };
+      return cached.data;
+    },
+  };
+}
+
+// The caller verifies the owner session both before and after the read. Return whole turns, never substrings.
+export async function ownerTurns(db: pg.Pool, input: unknown) {
+  if (!input || typeof input !== 'object') return null;
+  const { node, after } = input as { node?: unknown; after?: unknown };
+  const id = typeof node === 'string' && /^source:([1-9]\d{0,18})(?:@owner)?$/.exec(node)?.[1];
+  if (!id || BigInt(id) > 9223372036854775807n) return null;
+  if (after != null && (!Array.isArray(after) || after.length !== 2 ||
+      !Number.isInteger(after[0]) || Math.abs(after[0]) > 2147483647 ||
+      typeof after[1] !== 'string' || !after[1] || after[1].length > 1024 || after[1].includes('\0'))) return null;
+  const cursor = Array.isArray(after) ? after : null;
+  const result = await db.query(`
+    SELECT t.seq, t.uuid, t.role, t.ts, t.text_redacted AS text
+    FROM turns t JOIN sources s ON s.id = t.source_id
+    WHERE t.source_id = $1 AND s.tool <> ALL($2::text[])
+      AND ($3::int IS NULL OR (t.seq,t.uuid) > ($3::int,$4::text))
+    ORDER BY t.seq,t.uuid LIMIT 31`, [id, [...PRIVATE_TOOLS], cursor?.[0] ?? null, cursor?.[1] ?? null]);
+  if (!result.rowCount) return null;
+  const turns = result.rows.slice(0, 30);
+  const last = turns[turns.length - 1];
+  return { turns: turns.map(({ role, ts, text }) => ({ role, ts, text })),
+    next: result.rowCount > turns.length ? [last.seq, last.uuid] : null };
+}
 
 const PROCEDURAL = new Set(['rule', 'feedback', 'howto']);
 export function hitType(factKind: string | null, tool: string | null, srcKind: string | null): HitType {
@@ -58,14 +112,14 @@ export function tracer(db: pg.Pool) {
       stages[k] = (stages[k] ?? 0) + performance.now() - t0;
     }
   };
-  return async (q: string, nodeOf: (sourceId: string) => string | null) => {
+  return async (q: string, nodeOf: (sourceId: string) => string | null, owner = false) => {
     stages = {};
     const t0 = performance.now();
     // the default run decides (fold / cap / full / evidence exactly as memory_search's 6); a wider run, not timed, only lists
     // more candidates: its rows past the ones the default run looked at are 'out'
-    const r = await search(db, q, { limit: AI_HITS, explain: true });
+    const r = await search(db, q, { limit: AI_HITS, explain: true }, owner);
     const ms = performance.now() - t0, spent = { ...stages }, x = r.explain!;
-    const wide = (await search(db, q, { limit: WIDE, explain: true })).explain!.rows, decided = new Map(x.rows.map((row) => [row.id, row.why]));
+    const wide = (await search(db, q, { limit: WIDE, explain: true }, owner)).explain!.rows, decided = new Map(x.rows.map((row) => [row.id, row.why]));
     // neural links from the top 3 answers, to memories the search did not score (memory_search's ⇢ linked, off there by default)
     const s0 = performance.now();
     const linked = r.hits.length ? await associate(db, r.hits.slice(0, 3).map((h) => ({ chunkId: h.id, a: h.score / r.hits[0].score })),
@@ -73,20 +127,20 @@ export function tracer(db: pg.Pool) {
     const synapse = performance.now() - s0;
     // the vector leg's top 60 as search()'s v CTE ranks them for these options (no project / date / own filter), not timed
     const vec = r.qvec ? (await query(`SELECT id, 1 - (embedding <=> $1::halfvec) cos FROM chunks WHERE embedding IS NOT NULL
-      AND source_id NOT IN (${HIDDEN('$2')}) ORDER BY embedding <=> $1::halfvec LIMIT 60`, [r.qvec, [...PRIVATE_TOOLS]])).rows : [];
+      AND source_id NOT IN (${HIDDEN('$2', owner)}) ORDER BY embedding <=> $1::halfvec LIMIT 60`, [r.qvec, [...PRIVATE_TOOLS]])).rows : [];
     const vecR = new Map(vec.map((v, i) => [v.id as string, { r: i + 1, cos: round(Number(v.cos)) }]));
     const kwR = new Map(x.kw), biR = new Map(x.bi), hitAt = new Map(r.hits.map((h, i) => [h.id, i]));
     const viaAt = new Map(r.hits.slice(0, 3).flatMap((h, i): [string, number][] => [[h.id, i], ...(h.fid ? [[h.fid, i] as [string, number]] : [])])); // associate: via = fact id or chunk id
     const top = (legs: [string, number][]) => [...legs].sort((a, b) => a[1] - b[1]).slice(0, LEG_TOP);
     const tops = { kw: top(x.kw), bi: top(x.bi), vec: vec.slice(0, LEG_TOP).map((v, i): [string, number] => [v.id as string, i + 1]) };
     const ids = [...new Set([...wide.map((row) => row.id), ...linked.map((a) => a.chunk.id), ...Object.values(tops).flat().map(([id]) => id)])];
-    const info = new Map((await query(`SELECT c.id, c.source_id::text sid, coalesce(nullif(c.ctx_header, ''), c.text) label, s.tool, s.kind src_kind,
+    const info = new Map((await query(`SELECT c.id, c.source_id::text sid, CASE WHEN $2 THEN concat_ws(E'\\n', nullif(c.ctx_header, ''), c.text) ELSE coalesce(nullif(c.ctx_header, ''), c.text) END label, s.tool, s.kind src_kind,
         s.status, (SELECT kind FROM facts WHERE source_id = s.id LIMIT 1) fact_kind
-      FROM chunks c JOIN sources s ON s.id = c.source_id WHERE c.id = ANY($1)`, [ids])).rows.map((c) => [c.id as string, c]));
-    const mask = await hiddenNameMask(db, [...PRIVATE_TOOLS]); // a visible note may name a hidden one in a link
+      FROM chunks c JOIN sources s ON s.id = c.source_id WHERE c.id = ANY($1) AND s.tool <> ALL($3::text[])`, [ids, owner, [...PRIVATE_TOOLS]])).rows.map((c) => [c.id as string, c]));
+    const mask = await hiddenNameMask(db, owner ? [] : [...PRIVATE_TOOLS]); // a visible note may name a hidden one in a link
     const item = (id: string) => {
       const c = info.get(id), type = c ? hitType(c.fact_kind as string | null, c.tool as string, c.src_kind as string) : 'chat';
-      return { type, node: c && type !== 'private' ? nodeOf(c.sid as string) : null, label: c ? mask(String(c.label)).slice(0, LABEL) : '',
+      return { type, node: c && type !== 'private' ? nodeOf(c.sid as string) : null, label: !c ? '' : owner ? String(c.label) : mask(String(c.label)).slice(0, LABEL),
         status: (c?.status as string | null) ?? null };
     };
     const ranks = (id: string) => ({ kw: kwR.get(id) ?? null, bi: biR.get(id) ?? null, vec: vecR.get(id)?.r ?? null, cos: vecR.get(id)?.cos ?? null });

@@ -11,6 +11,7 @@ import { join } from 'node:path';
 const tmp = mkdtempSync(join(tmpdir(), 'memhub-daily-'));
 const SCHEMA = `memhub_daily_test_${process.pid}`;
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 process.env.MEMHUB_MEMORY_VAULT = join(tmp, 'vault');
 process.env.MEMHUB_VAULTS = '';
 process.env.MEMHUB_NO_REINDEX = '1';

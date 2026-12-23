@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 const SCHEMA = `memhub_brainstats_test_${process.pid}`;
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 const { connect, ROOT } = await import('../src/db.ts');
 const { MEMORY_PROJECT } = await import('../src/notes.ts');
 const { brainStats } = await import('../src/brain-stats.ts');

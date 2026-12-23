@@ -4,7 +4,7 @@
 // request/result files), Ollama Cloud (--runner ollama), or DeepSeek's API (ลุงจืด 2026-10-10, --runner deepseek). Claude-only sources (Google = kind 'doc', chats shown them = hide_as) are never dreamed.
 // Design + sources: docs/research/phase4-design.md §3–5.
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type pg from 'pg';
@@ -868,10 +868,10 @@ export async function retireForgotten(db: pg.Pool, facts: { fid: string; path: s
     await indexVault(db, MEMORY_VAULT);
     // a project this forget left with no notes: writeHubs skips it, so its hub would keep listing the forgotten titles
     const left = new Set((await db.query(`SELECT DISTINCT coalesce(project, '') p FROM facts WHERE coalesce(project, '') = ANY($1)`, [[...projects]])).rows.map((r) => r.p));
-    for (const p of [...projects].filter((x) => !left.has(x))) {
-      const hub = `hubs/${hubName(p)}.md`;
+    for (const p of [...projects].filter((x) => !left.has(x))) for (const name of [hubName(p), scopedHub(p)]) {
+      const hub = `hubs/${name}.md`;
       const { fm, body } = existsSync(join(MEMORY_VAULT, hub)) ? parseNote(readFileSync(join(MEMORY_VAULT, hub), 'utf8')) : { fm: {} as Fm, body: '' };
-      if (fm.memhub !== 'hub' || fm.project !== p || isEdited(fm, body)) continue; // another project's hub (same slug) / his edit
+      if (fm.memhub !== 'hub' || (fm.project !== p && fm.freshness !== 'directory') || isEdited(fm, body)) continue;
       beforeMachineWrite(MEMORY_VAULT, hub);
       try { unlinkSync(join(MEMORY_VAULT, hub)); } catch (e) { console.warn(`forget: kept ${hub}: ${(e as Error).message}`); }
     }
@@ -885,10 +885,33 @@ export async function retireForgotten(db: pg.Pool, facts: { fid: string; path: s
 const DONT_RE = /ห้าม|อย่า|\b(?:never|do not|don't|must not)\b/i;
 export type HubDoc = { rel: string; fm: Fm; body: string };
 
+const scopedHub = (project: string) => `${hubName(project)}-${sha(project).slice(0, 10)}`;
+const hubLabel = (project: string) => project.replace(/^(\w:)\/(?:users|home)\/[^/]+/i, '$1/~').replace(/[\r\n\[\]`]/g, ' ');
+
+// Keep existing card/daily links useful without letting one repo replace another's instructions.
+// Once split, keep the specific link stable even if one of the projects disappears.
+function hubDirectories(projects: string[], docs: HubDoc[]) {
+  const folder = join(MEMORY_VAULT, 'hubs');
+  const names = new Set(existsSync(folder) ? readdirSync(folder) : []);
+  const split = new Set<string>();
+  const groups = Map.groupBy(projects.filter(Boolean), p => hubName(p).toLowerCase());
+  for (const [base, members] of groups) {
+    if (members.length === 1 && base !== 'global hub' && !names.has(scopedHub(members[0]) + '.md')) continue;
+    for (const p of members) split.add(p);
+    if (base === 'global hub') continue; // reserved for global rules
+    const links = members.sort().map(p => `- \`${hubLabel(p)}\` → [[${scopedHub(p)}]]`);
+    docs.push({ rel: `hubs/${hubName(members[0])}.md`, fm: {
+      memhub: 'hub', project: '', active_facts: '0', freshness: 'directory', tags: ['memhub/hub-index'],
+    }, body: `# ${base}\n\nเลือกพาธให้ตรงกับโปรเจกต์ก่อนอ่านกฎ\n\n${links.join('\n')}\n` });
+  }
+  return split;
+}
+
+
 /** hubs/<project> hub.md = the playbook every app reads (ลุงจืด 2026-10-18 "ตอน dream ต้องสรุปเป็น kms หรือ skill ที่ ai เอาไปใช้ได้เลย
  *  … จุดประสงค์คือคิดเหมือนลุงจืด"): current facts only (search.ts ✓) as rules / ห้ามทำ / his preferences / knowledge / howto;
  *  replaced ones only as "→ X แทน" (superseded; search.ts layers' rules: the older side of a CONFLICT whose newer side is his
- *  words > GAP_DAYS later, an older fact naming what a fact of his says เลิกใช้); the other conflicts and pending proposals
+ *  words > GAP_DAYS later, an older fact naming what a fact of his says เลิกใช้); all active conflicts and pending proposals
  *  under ถามลุงจืดก่อน. Every line [fid] day คำลุงจืด|AI-only. global hub = global facts. + hubs/_review.md. SQL only, no LLM
  *  (an LLM-written AGENTS.md cost +20% and did not help: project-skills-over-mcp). Reads only: writeHubs writes them. */
 export async function hubDocs(db: pg.Pool): Promise<HubDoc[]> {
@@ -897,7 +920,7 @@ export async function hubDocs(db: pg.Pool): Promise<HubDoc[]> {
   const rel = (p: string) => basename(p.replace(/\\/g, '/'), '.md');
   const [rowsRes, unsummarizedRes, mask] = await Promise.all([
     db.query(
-      `SELECT f.fid, f.kind, coalesce(f.project, '') project, f.pinned, coalesce(f.importance, 5)::int importance,
+      `SELECT f.fid, f.kind, coalesce(f.project, '') project, f.scope, f.pinned, coalesce(f.importance, 5)::int importance,
               greatest(cardinality(f.session_ids), 1)::int proof, f.created_at, f.valid_at, ${SAID('f')} said, ${HIS('f')} his,
               ${HID('f.superseded_by')} superseded_by, ${HID('f.review_target')} review_target, s.status, s.path,
               (SELECT t.text_redacted FROM turns t WHERE t.source_id = s.id LIMIT 1) body,
@@ -947,15 +970,17 @@ export async function hubDocs(db: pg.Pool): Promise<HubDoc[]> {
   for (const c of conflicts) {
     const [o, n] = [byFid.get(c.a)!, byFid.get(c.b)!].sort((x, y) => at(x) - at(y)), gap = (at(n) - at(o)) / 864e5;
     if (gap > GAP_DAYS && n.his) retired.set(o.fid, `น่าจะเลิกใช้: [${n.fid}] ${when(n)} ใหม่กว่า ${Math.round(gap)} วัน (ขัดกันเรื่อง ${c.on})`);
-    else ask(n.fid, o.fid, c.on);
+    // Neither side of a live conflict belongs in the actionable playbook.
+    ask(n.fid, o.fid, c.on);
   }
   const byProject = new Map<string, R[]>();
   for (const r of rows) (byProject.get(r.project) ?? byProject.set(r.project, []).get(r.project)!).push(r);
   const sec = (title: string, xs: string[], cap = 20) => (!xs.length ? '' : `\n## ${title}\n` + xs.slice(0, cap).map((l) => `- ${l}\n`).join('') +
     (xs.length > cap ? `- …อีก ${xs.length - cap} ข้อ (memory_search)\n` : ''));
   const docs: HubDoc[] = [];
+  const split = hubDirectories([...byProject.keys()], docs);
   for (const [project, rs] of byProject) {
-    const facts = rs.filter((r) => r.kind !== 'card');
+    const facts = rs.filter((r) => r.kind !== 'card' && (project || r.scope === 'global'));
     const active = facts.filter((r) => r.status === 'active');
     const cards = rs.filter((r) => r.kind === 'card').sort((a, b) => +b.created_at - +a.created_at);
     const unsummarized = pendingByProj.get(project) ?? 0;
@@ -984,7 +1009,8 @@ export async function hubDocs(db: pg.Pool): Promise<HubDoc[]> {
     const askLines = [...askHere.map(([n, x]) => `${line(byFid.get(n)!, 200)} · ขัดกันเรื่อง ${[...x.on].join(', ')} กับ:` +
         [...x.olds].slice(0, 3).map((o) => `\n  - ${line(byFid.get(o)!, 160)}`).join('') + (x.olds.size > 3 ? `\n  - …อีก ${x.olds.size - 3} ข้อ` : '')),
       ...facts.filter((r) => r.status === 'pending').map((r) => `${line(r, 200)} · AI เสนอให้แทน [${r.review_target ?? '?'}]: รอลุงจืดอนุมัติ (hubs/_review.md)`)];
-    const body = `# ${project ? projectName(project) : 'global'} hub — คู่มือคิดแบบลุงจืด\n\n` +
+    const label = split.has(project) ? hubLabel(project) : projectName(project) || 'global';
+    const body = `# ${label} hub — คู่มือคิดแบบลุงจืด\n\n` +
       `ความจำ active ${active.length} รายการ · การ์ดเซสชัน ${cards.length} ใบ · สถานะ: ${freshLabel}\n\n` +
       `AI อ่านหน้านี้แล้วทำงานต่อได้ทันที: dream เขียนใหม่ทุกคืนจากความจำที่ยังใช้ได้เท่านั้น\n` +
       `- ตัดสินใจตาม: กฎ + ห้ามทำ → ลุงจืดชอบแบบนี้ → ความรู้/วิธีทำ · เรื่องใน "ถามลุงจืดก่อน" ถามเขาก่อนลงมือ · "เลิกใช้แล้ว" ห้ามใช้\n` +
@@ -998,7 +1024,7 @@ export async function hubDocs(db: pg.Pool): Promise<HubDoc[]> {
       sec('วิธีทำ (howto / deploy / แก้ปัญหา)', howto.map((r) => line(r, 200)), 15) +
       sec('เลิกใช้แล้ว → ใช้ตัวใหม่แทน', replaced) +
       sec('งานล่าสุด (การ์ดเซสชัน · บันทึก)', cards.slice(0, 5).map((r) => `[${r.fid}] ${when(r)} การ์ดเซสชัน — ${cardTxt(r)}`));
-    docs.push({ rel: `hubs/${hubName(project)}.md`, body, fm: {
+    docs.push({ rel: `hubs/${split.has(project) ? scopedHub(project) : hubName(project)}.md`, body, fm: {
       memhub: 'hub', project, freshness: unsummarized > 0 ? `stale:${unsummarized}` : 'up_to_date', active_facts: String(active.length), tags: ['memhub/hub'],
     } });
   }
@@ -1007,7 +1033,7 @@ export async function hubDocs(db: pg.Pool): Promise<HubDoc[]> {
   const orphans = (await db.query(`SELECT s.path FROM facts f JOIN sources s ON s.id = f.source_id
     WHERE (f.edited OR f.pinned OR f.run IS NULL OR f.user_owned) AND coalesce(s.status, 'active') IN ('active', 'pending') AND ${ORPHAN} ORDER BY s.path`)).rows;
   const validAt = new Map(rows.map((r) => [r.fid as string, at(r)]));
-  // > GAP_DAYS apart: the newer one is likely the decision now, so the line says which and how to apply it
+  // Age is context for review, not approval to overwrite a note.
   const newer = (a: string, b: string) => {
     const d = (validAt.get(b)! - validAt.get(a)!) / 864e5, [o, n] = d > 0 ? [a, b] : [b, a];
     return Math.abs(d) > GAP_DAYS ? ` → [[${fidRel.get(n)}]] ใหม่กว่า ${Math.round(Math.abs(d))} วัน: ถ้าข้อใหม่ถูก ให้ supersede ข้อเก่า (memory_save replaces:[${o}])` : '';
@@ -1016,7 +1042,7 @@ export async function hubDocs(db: pg.Pool): Promise<HubDoc[]> {
     `# Review queue\n\nDream proposals that touch your own notes or assistant-only claims. Open one and set **status**:\n` +
     `- \`active\` = accept (the target gets superseded tonight; a "เสนอเลิกใช้" proposal retires it, nothing replaces it)\n- \`rejected\` = reject (never proposed again)\n\n` +
     (pending.length ? pending.map((r) => `- [[${rel(r.path)}]] vs [[${fidRel.get(r.review_target) ?? r.review_target}]]`).join('\n') : '- (empty)') + '\n' +
-    (conflicts.length ? `\n## CONFLICT: ขัดกันเอง\nสองข้อนี้ยัง active ทั้งคู่ แต่ข้อหนึ่งบอกว่าไม่เกี่ยว/ห้าม/เลิกใช้ชื่อนี้ อีกข้อใช้ชื่อนี้อยู่. ` +
+    (conflicts.length ? `\n## CONFLICT: ขัดกันเอง\nสองข้อนี้ยัง active ทั้งคู่ ตรวจต้นทางและขอบเขตก่อนนำไปใช้ ` +
       `แก้ข้อที่ผิด (memory_save replaces:[fid]) หรือตั้ง status \`rejected\`\n\n` +
       conflicts.map((c) => `- [[${fidRel.get(c.a)}]] ↔ [[${fidRel.get(c.b)}]] · ${c.on}${newer(c.a, c.b)}`).join('\n') + '\n' : '') +
     (orphans.length ? `\n## Forgotten chats, your notes\nEvery chat these notes came from was forgotten (\`forget\`), but they are yours (edited, pinned, saved, or a rule/feedback), so they were kept. ` +

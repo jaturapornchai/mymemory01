@@ -1,0 +1,40 @@
+.usage-btn b {
+  padding: 0 5px;
+  border-radius: 10px;
+  background: #ffd184;
+  color: #302109;
+  line-height: 1.4;
+}
+.usage ul {
+  margin: 0 0 16px;
+  border-inline-start: 3px solid #db9932;
+  padding: 8px 12px 8px 30px;
+  background: rgba(219, 153, 50, .12);
+}
+.usage label { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.usage select, .usage .usage__grid article {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-solid);
+  border-radius: 12px;
+}
+.usage select { font: inherit; color: inherit; padding: 6px 10px; }
+.usage__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 275px), 1fr));
+  gap: 12px;
+  margin-block: 16px;
+}
+.usage .usage__grid article { padding: 14px 16px; }
+.usage dl { margin: 0; }
+.usage dl div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; line-height: 1.9; }
+.usage dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.usage p, .usage dt, .usage small { font-size: 14px; color: var(--text-2); }
+.usage p { margin: 6px 0; line-height: 1.6; }
+@media (max-width: 1100px) {
+  .hud-header:has(.usage-btn) .brand__sub { display: none; }
+}
+@media (max-width: 700px) {
+  .hud-header:has(.usage-btn) .brand { display: none; }
+  .hud-header__tools:has(.usage-btn) { flex-wrap: wrap; width: 100%; justify-content: flex-end; }
+  .hud-header__tools .btn.usage-btn { font-size: 13px; padding-inline: 8px; }
+}

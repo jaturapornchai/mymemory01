@@ -15,7 +15,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'memhub-e2e-'));
 const SCHEMA = `memhub_e2e_test_${process.pid}`; // per run: a concurrent run must never drop our schema (writes would fall through to public)
 const ENV: Record<string, string> = {
   ...(process.env as Record<string, string>),
-  MEMHUB_PG_SCHEMA: SCHEMA, MEMHUB_LIVE_DIR: join(tmp, 'live'), MEMHUB_ARCHIVE_DIR: join(tmp, 'archive'),
+  MEMHUB_PG_SCHEMA: SCHEMA, MEMHUB_RERANK_URL: '', MEMHUB_LIVE_DIR: join(tmp, 'live'), MEMHUB_ARCHIVE_DIR: join(tmp, 'archive'),
   MEMHUB_MEMORY_VAULT: join(tmp, 'vault'), MEMHUB_VAULTS: '', ANTHROPIC_BASE_URL: 'https://api.anthropic.com',
 };
 delete ENV.MEMORY_HUB_INTERNAL;
@@ -98,7 +98,8 @@ test('a new session finds it: Thai paraphrase, English, and full text via memory
 });
 
 test('compact by default → full → focused get → timeline: same visible ids and one recall per read', async () => {
-  const name = 'compact-read-test', m = await mcp(ENV, name);
+  // no embedder: under load one call can miss it and the next not, and the two hit lists would differ
+  const name = 'compact-read-test', m = await mcp({ ...ENV, OLLAMA_URL: 'http://127.0.0.1:9' }, name);
   const rows = async () => (await db.query(
     'SELECT kind, chunk_id, rank, chars FROM access_log WHERE client = $1 ORDER BY id', [name])).rows;
   const observed: { kind: string; chunk_id: string; rank: number; chars: number }[] = [];
@@ -117,7 +118,9 @@ test('compact by default → full → focused get → timeline: same visible ids
     assert.ok(hits.length && result.includes('7731') && result.includes('src '));
     await check('search', hits, result);
     const compact = await m.call('memory_search', { ...q, detail: 'compact' });
-    assert.equal(compact.split('\n').slice(1).join('\n'), result.split('\n').slice(1).join('\n'));
+    // a busy embedder may add its keyword-only note to either call
+    const body = (s: string) => s.split('\n').slice(1).filter((l) => !l.startsWith('(keyword-only')).join('\n');
+    assert.equal(body(compact), body(result));
     await check('search', hits, compact);
     const full = await m.call('memory_search', { ...q, detail: 'full' });
     assert.deepEqual(ids(full), hits);

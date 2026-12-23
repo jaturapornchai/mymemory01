@@ -6,6 +6,7 @@ import { fmtDate } from './lib/format';
 import { shown, useNow, useReducedMotion } from './lib/hooks';
 import { useBrainData } from './lib/useBrainData';
 import { useDriver } from './lib/useDriver';
+import { ACTIVITY, isActivity, type LiveFeed, type LiveCall } from './lib/live';
 import { useLive } from './lib/useLive';
 import { useTheme } from './lib/theme';
 import { Header, StatStrip, ViewTools, type StatValues } from './components/Hud';
@@ -24,11 +25,29 @@ const BrainScene = dynamic(() => import('./components/BrainScene'), {
 // the brain view (2D canvas + one picture) is only fetched when the สมอง button is first pressed
 const BrainView = dynamic(() => import('./components/BrainView'), { ssr: false });
 
+function ActivityNotice({ feed }: { feed: LiveFeed }) {
+  const [last, setLast] = useState<LiveCall | null>(null);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const off = feed.on((c, fresh) => {
+      if (!fresh || !c.count) return;
+      setLast(c);
+      clearTimeout(timer);
+      timer = setTimeout(() => setLast(null), 3200);
+    });
+    return () => { off(); clearTimeout(timer); };
+  }, [feed]);
+  if (!last || !isActivity(last.kind)) return null;
+  return <div className="activity-notice" key={last.t + last.kind} data-kind={last.kind}>
+    <i aria-hidden="true" />{ACTIVITY[last.kind]} · {last.count} ครั้ง
+  </div>;
+}
+
 export default function Page() {
   const { store, rev, tick, status } = useBrainData();
   const [sceneReady, setSceneReady] = useState(false);
   const { graph, activeEvents, replay, actions, ready } = useDriver(store, sceneReady);
-  const { feed, available: liveAvailable } = useLive(store, store.mode === 'local'); // re-evaluated per merge (tick re-renders)
+  const { feed, available: liveAvailable } = useLive(store, store.at > 0); // re-evaluated per merge (tick re-renders)
   // the boot screen stays until the driver has the data (and starts the intro): the first HUD painted is the intro's
   const booting = status === 'loading' || (status !== 'error' && !ready);
   const reduced = useReducedMotion();
@@ -123,7 +142,7 @@ export default function Page() {
   // the table, else the selection
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || document.querySelector('dialog.reader[open]')) return;
       if (introRunning && !table) return actions.live();
       if (hover) {
         dismissed.current = hover.id;
@@ -164,7 +183,7 @@ export default function Page() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, graph, store, tick]);
   // memoized with SidePanel: the replay re-renders the page ~30×/s, the side panel only needs it for its own inputs
-  const tools = useMemo(() => <ViewTools follow={follow} followPaused={followPaused} onFollow={() => setFollow((f) => !f)} table={table} onTable={() => { setTable((t) => !t); setHow(false); }} brain={brain} onBrain={onBrain} onAsk={liveAvailable ? onAsk : undefined} />, [follow, followPaused, table, brain, onBrain, liveAvailable, onAsk]);
+  const tools = useMemo(() => <ViewTools follow={follow} followPaused={followPaused} onFollow={() => setFollow((f) => !f)} table={table} onTable={() => { setTable((t) => !t); setHow(false); }} brain={brain} onBrain={onBrain} onAsk={liveAvailable && store.mode === 'local' ? onAsk : undefined} />, [follow, followPaused, table, brain, onBrain, liveAvailable, onAsk, store.mode]);
   const howRow = useMemo(() => <HowRow apps={store.apps} open={how} onOpen={onHow} lens={lens} onLens={onLens} semantic={semantic} onSemantic={onSemantic} />, [store.apps, how, onHow, lens, onLens, semantic, onSemantic]);
 
   const selected = selectedId ? (store.nodes.get(selectedId) ?? null) : null;
@@ -175,6 +194,7 @@ export default function Page() {
       <BrainScene
         graph={graph}
         activeEvents={activeEvents}
+        activityFeed={live && !brain && !table ? feed : undefined}
         follow={follow}
         reducedMotion={reduced}
         selectedNodeId={selectedId}
@@ -193,13 +213,14 @@ export default function Page() {
 
       {/* inert while the brain view covers it: no tab stop or screen-reader stop behind the dialog */}
       <div className="hud" inert={brain}>
-        <Header mode={store.mode} status={booting ? 'loading' : status} replaySpeed={live ? null : replay.speed} playing={replay.playing} ring={landed} tools={tools} hud={hud} onHud={onHud} />
+        <Header viewer={store.viewer} mode={store.mode} status={booting ? 'loading' : status} replaySpeed={live ? null : replay.speed} playing={replay.playing} ring={landed} tools={tools} hud={hud} onHud={onHud} />
         <StatStrip stats={stats} instant={!live || reduced}>
           {howRow}
         </StatStrip>
         {/* hidden during the intro (CSS) unless the ข้อมูล sheet is open: a fixed head keeps the memo from re-rendering it */}
         <SidePanel store={store} tick={tick} head={introRunning && !hud ? null : replay.head} now={now} tab={tab} onTab={setTab} onPick={pick} tools={tools} />
         <div className="hud__bl">
+          {live && !selected && !brain && !table && <ActivityNotice feed={feed} />}
           {selected && <DetailsPanel node={selected} store={store} onClose={() => setSelectedId(null)} onFocus={() => setFocus({ nodeId: selected.id })} />}
         </div>
         <IntroCaption

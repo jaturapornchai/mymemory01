@@ -15,9 +15,11 @@ const SCHEMA = `memhub_private_test_${process.pid}`;
 const VAULT = join(tmpdir(), `memhub-private-vault-${process.pid}`, 'memory-hub');
 const ENV: Record<string, string> = { ...(process.env as Record<string, string>), MEMHUB_PG_SCHEMA: SCHEMA, MEMHUB_PUBLIC_SALT: 'test-salt',
   MEMHUB_MEMORY_VAULT: VAULT, MEMHUB_NO_REINDEX: '1' };
-for (const k of ['MEMORY_HUB_INTERNAL', 'MEMHUB_ANTHROPIC_ONLY', 'MEMHUB_PRIVATE_SOURCES', 'ANTHROPIC_BASE_URL']) delete ENV[k];
+for (const k of ['MEMORY_HUB_INTERNAL', 'MEMHUB_ANTHROPIC_ONLY', 'ANTHROPIC_BASE_URL']) delete ENV[k];
+ENV.MEMHUB_RERANK_URL = ''; // who sees what, not the order a local reranker gives
+ENV.MEMHUB_PRIVATE_SOURCES = '1'; // '1', not unset: db.ts loads .env, whose MEMHUB_PRIVATE_SOURCES=0 would come back (also in child processes)
 Object.assign(process.env, ENV);
-for (const k of ['MEMHUB_ANTHROPIC_ONLY', 'MEMHUB_PRIVATE_SOURCES', 'ANTHROPIC_BASE_URL']) delete process.env[k];
+for (const k of ['MEMHUB_ANTHROPIC_ONLY', 'ANTHROPIC_BASE_URL']) delete process.env[k];
 const { connect, ROOT } = await import('../src/db.ts');
 const { clean, hideDreamed, indexToolFile, normProject } = await import('../src/importer.ts');
 const { offsiteBackend, privateOk } = await import('../src/guard.ts');

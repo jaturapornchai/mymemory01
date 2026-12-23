@@ -3,6 +3,7 @@
 // route over the brain, then every scored candidate grouped by what became of it. Remounted per ask (key), so a new ask
 // cancels the old replay's timers.
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import ReadMemory from '../ReadMemory';
 import type { Trace, TraceRow } from '../../lib/live';
 import { HIT_NAME, REGION } from './regions';
 import { planTrace, traceNote, type Plan } from './routes';
@@ -26,7 +27,7 @@ function Items({ items }: { items: readonly Item[] }) {
         <li key={i}>
           <span className="al__rank">{it.rank}</span>
           <span className="bv__chip">{HIT_NAME[it.type]}</span>
-          <span className="al__label">{it.label}</span>
+          <span className="al__label">{it.label}{it.node && <ReadMemory node={it.node} />}</span>
           {it.note && <span className="al__note">{it.note}</span>}
         </li>
       ))}
@@ -81,7 +82,7 @@ function Candidates({ rows }: { rows: readonly TraceRow[] }) {
                 r.ev ? `+แชตต้นทาง ${r.ev}` : '',
                 r.status ?? '',
               ];
-              return { rank: `#${at.get(r)}`, type: r.type, label: r.type === 'private' ? PRIVATE_TEXT : r.label, note: note.filter(Boolean).join(' · ') };
+              return { rank: `#${at.get(r)}`, node: r.node, type: r.type, label: r.type === 'private' ? PRIVATE_TEXT : r.label, note: note.filter(Boolean).join(' · ') };
             })}
           />
         </details>

@@ -11,6 +11,7 @@ import { join } from 'node:path';
 const tmp = mkdtempSync(join(tmpdir(), 'memhub-dream-'));
 const SCHEMA = `memhub_dream_test_${process.pid}`; // per run: a concurrent run must never drop our schema (writes would fall through to public)
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 process.env.MEMHUB_MEMORY_VAULT = join(tmp, 'vault');
 process.env.MEMHUB_DREAM_RUNS = join(tmp, 'runs');
 process.env.MEMHUB_VAULTS = '';
@@ -220,7 +221,7 @@ test('pass A → card + facts ADDed with real provenance; bogus turn ids rejecte
 
 test('priority order: a fact outranks its own source chat, which is folded under it (↳) instead of taking a slot', async () => {
   const q = 'memhub postgres port 5441';
-  const { hits } = await search(db, q, { semantic: false, limit: 8 });
+  const { hits } = await search(db, q, { semantic: false, limit: 8, currentProject: 'd:/demo' });
   const [top] = hits;
   assert.equal(top.kind, 'fact', hitLine(top));
   const src = top.evidence?.find((e) => e.session_id === 's1');

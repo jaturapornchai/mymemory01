@@ -1,7 +1,7 @@
 'use client';
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import type { BrainEvent, EventKind } from '../lib/brain';
-import { clientName, runSearch, type HitType, type LiveCall, type LiveFeed, type Trace } from '../lib/live';
+import { ACTIVITY, isActivity, clientName, runSearch, type HitType, type LiveCall, type LiveFeed, type Trace } from '../lib/live';
 import type { BrainStore } from '../lib/store';
 import { HIT_NAME, IMAGE, REGION, REGIONS, type RegionId } from './brainview/regions';
 import AskLog from './brainview/AskLog';
@@ -38,6 +38,14 @@ function kindOf(c: LiveCall): keyof typeof KIND_RGB {
 }
 
 function CallRow({ c }: { c: LiveCall }) {
+  if (c.count && isActivity(c.kind)) {
+    const color = KIND_RGB[c.kind === 'sync' ? 'turn' : c.kind];
+    return <li className="bv__call" style={{ '--c': rgbCss(color) } as CSSProperties}>
+      <span className="bv__time">{TIME.format(c.t)}</span>
+      <span className="bv__app"><span className="bv__dot" aria-hidden="true" />{ACTIVITY[c.kind]}</span>
+      <span className="bv__ms">{c.count} ครั้ง</span>
+    </li>;
+  }
   const kind = kindOf(c);
   const hidden = c.query === null && (c.kind === 'search' || c.hits.some((h) => h.type === 'private'));
   const text = hidden ? PRIVATE_TEXT : (c.query ?? NO_QUERY[c.kind] ?? `(${c.kind})`);
@@ -107,7 +115,7 @@ export default function BrainView(props: { store: BrainStore; feed: LiveFeed; li
   useEffect(() => {
     (ask && askRef.current ? askRef.current : closeRef.current)?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || document.querySelector('dialog.reader[open]')) return;
       e.stopPropagation();
       onClose();
     };
@@ -118,9 +126,10 @@ export default function BrainView(props: { store: BrainStore; feed: LiveFeed; li
   // LOCAL: every real call is a route the moment it arrives (older ones, from before the view opened, only fill the ticker)
   useEffect(() => {
     if (!live) return;
+    setCalls(feed.calls.slice(-TICKER_ROWS));
     return feed.on((c, fresh) => {
       setCalls(feed.calls.slice(-TICKER_ROWS));
-      if (fresh) launch(planCall(c.kind, c.ms, c.hits.map((h) => h.type)));
+      if (fresh) launch(c.kind === 'sync' ? planTurn() : planCall(c.kind, c.ms, c.hits.map((h) => h.type)));
     });
   }, [feed, live, launch]);
 
@@ -195,7 +204,7 @@ export default function BrainView(props: { store: BrainStore; feed: LiveFeed; li
   const tip = marked ? REGION[marked] : null;
 
   return (
-    <section className="bv" role="dialog" aria-modal="true" aria-label="สมอง แผนที่ความคิดของ memory-hub">
+    <section className="bv" data-owner={store.viewer === 'owner' || undefined} role="dialog" aria-modal="true" aria-label="สมอง แผนที่ความคิดของ memory-hub">
       <header className="bv__head">
         <div>
           <h2 className="bv__title">สมอง</h2>
@@ -238,7 +247,8 @@ export default function BrainView(props: { store: BrainStore; feed: LiveFeed; li
           ))}
         </ul>
         {live && (
-          <aside className="bv__side" aria-label="ทดสอบถาม และคำขอจาก AI">
+          <aside className="bv__side" aria-label="กิจกรรมล่าสุด">
+            {store.mode === 'local' && <>
             <form className="bv__search" onSubmit={onSearch} role="search">
               <input ref={askRef} name="q" type="search" className="bv__input" aria-label="ทดสอบถามความจำ" placeholder="ทดสอบถาม เช่น memory-hub ห้ามเดา" maxLength={300} autoComplete="off" />
               <button type="submit" className="btn" disabled={search.phase === 'wait'}>
@@ -258,9 +268,10 @@ export default function BrainView(props: { store: BrainStore; feed: LiveFeed; li
               )}
               {search.phase === 'done' && <AskLog key={search.seq} trace={search.trace} launch={launch} reduced={reduced} />}
             </div>
-            <h3 className="bv__h">คำขอล่าสุดจาก AI</h3>
-            <ol className="bv__ticker" aria-label="คำขอล่าสุดจาก AI" aria-live="off">
-              {calls.length === 0 && <li className="bv__empty">ยังไม่มีคำขอ รอ AI เรียกความจำ…</li>}
+            </>}
+            <h3 className="bv__h">กิจกรรมล่าสุด</h3>
+            <ol className="bv__ticker" aria-label="กิจกรรมล่าสุด" aria-live="off">
+              {calls.length === 0 && <li className="bv__empty">รอกิจกรรมใหม่…</li>}
               {[...calls].reverse().map((c) => (
                 <CallRow key={`${c.t}|${c.kind}`} c={c} />
               ))}

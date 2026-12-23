@@ -15,6 +15,7 @@ export interface Fact {
 }
 /** a memory a step found: its rank there, type, text, and a short note (where else it ranked, a cosine) */
 export interface Item {
+  node?: string | null;
   rank: string;
   type: HitType;
   label: string;
@@ -93,8 +94,8 @@ export function rowGroups(rows: readonly TraceRow[]): RowGroup[] {
   ].filter((x) => x.rows.length);
 }
 
-function item(rank: string, h: { type: HitType; label: string }, note?: string): Item {
-  return { rank, type: h.type, label: h.type === 'private' ? '(ข้อมูลส่วนตัว)' : h.label, ...(note && { note }) };
+function item(rank: string, h: { type: HitType; label: string; node?: string | null }, note?: string): Item {
+  return { rank, ...(h.node && { node: h.node }), type: h.type, label: h.type === 'private' ? '(ข้อมูลส่วนตัว)' : h.label, ...(note && { note }) };
 }
 
 /** The test-ask steps of one trace. Without the server's explain (an older brain-serve) there is nothing to tell: []. */

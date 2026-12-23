@@ -55,6 +55,7 @@
  * ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
  */
 import { memo, useEffect, useRef, useState } from 'react';
+import { isActivity, type LiveFeed } from '../lib/live';
 import { useSize } from '../lib/hooks';
 import type { BrainEvent, BrainLink, BrainNode } from '../lib/brain';
 import { createEngine, type Engine, type View } from './brain/engine';
@@ -73,6 +74,7 @@ export interface Spotlight {
 export interface BrainSceneProps {
   graph: SceneGraph;
   activeEvents: readonly BrainEvent[];
+  activityFeed?: LiveFeed;
   follow: boolean;
   reducedMotion: boolean;
   selectedNodeId?: string | null;
@@ -226,6 +228,9 @@ function BrainSceneImpl(props: BrainSceneProps) {
     };
   }, [mount, hostRef, selectedNodeId]);
   useEffect(() => engine.current?.setIntro(intro ?? null), [intro]); // declared before setGraph: same commit, bounds first
+  useEffect(() => props.activityFeed?.on((c, fresh) => {
+    if (fresh && isActivity(c.kind)) engine.current?.wave(c.kind, c.count ?? 1);
+  }), [props.activityFeed]);
   useEffect(() => engine.current?.setGraph(graph), [graph]);
   useEffect(() => engine.current?.setFollow(follow), [follow]);
   useEffect(() => engine.current?.setReducedMotion(reducedMotion), [reducedMotion, mount]);

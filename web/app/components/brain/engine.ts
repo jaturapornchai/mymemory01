@@ -12,7 +12,10 @@ import { Governor, type GovAction } from './quality';
 import { addAdjacency, echoOf, placeFallback, SlotTable, type Slot } from './slots';
 import { BASE_LINEAR, THEME, TIERS, TYPE_INDEX, TYPES, appLinear, fireAmp, hexToLinear, linkStyle, nodeRadius, rimLevel, type Theme, type Tier, type Vec3 } from './style';
 
+import type { ActivityKind } from '../../lib/live';
+
 export type { View };
+
 export interface EngineCallbacks {
   hover(node: BrainNode | null, xy: { x: number; y: number } | null): void;
   select(node: BrainNode | null): void;
@@ -36,6 +39,7 @@ export interface Engine {
   readonly tier: Tier;
   setGraph(g: { nodes: readonly BrainNode[]; links: readonly BrainLink[] }): void;
   fire(events: readonly BrainEvent[]): void;
+  wave(kind: ActivityKind, count: number): void;
   setFollow(b: boolean): void;
   setReducedMotion(b: boolean): void;
   setSelected(id: string | null): void;
@@ -103,7 +107,12 @@ export function createEngine(host: HTMLElement, o: EngineOptions): Engine {
   let dpr = dprMax;
   renderer.setPixelRatio(dpr);
 
+  const waveAt = new Float32Array(4).fill(NEVER);
+  const waveGain = new Float32Array(4);
   const U: Uniforms = {
+    uWaveAt: { value: waveAt },
+    uWaveGain: { value: waveGain },
+    uWaveRadius: { value: 1 },
     uTime: { value: 0 },
     uReduced: { value: o.reducedMotion ? 1 : 0 },
     uProbe: { value: o.probe ? 1 : 0 },
@@ -118,6 +127,7 @@ export function createEngine(host: HTMLElement, o: EngineOptions): Engine {
     uMorph: { value: 0 },
   };
   const EU: Uniforms = { uSpeed: { value: 50 }, uAmbient: { value: spec.ambient }, uAmbI: { value: spec.ambientI }, uCentroid: { value: new Vector3() }, uRes: { value: new Vector2(1, 1) } };
+  U.uWaveOrigin = EU.uCentroid;
   const nodes = new Nodes(scene, U, spec.icoDetail, EU.uRes);
   const edges = new Edges(scene, U, spec.segments, EU, light);
   let fx: Fx;
@@ -336,6 +346,7 @@ export function createEngine(host: HTMLElement, o: EngineOptions): Engine {
     R = 20;
     for (const [p, r] of pts) R = Math.max(R, center.distanceTo(v3.set(...p)) + r);
     (EU.uCentroid.value as Vector3).copy(center);
+    U.uWaveRadius.value = R;
     EU.uSpeed.value = 0.5 * R;
     if (rig.framed) rig.setBounds(R);
     else rig.frame(center, R);
@@ -781,12 +792,22 @@ export function createEngine(host: HTMLElement, o: EngineOptions): Engine {
     },
     setGraph,
     fire,
+    wave(kind, count) {
+      if (o.probe || reduced) return;
+      const i = { search: 0, get: 1, related: 2, sync: 3 }[kind];
+      const now = clock();
+      waveAt[i] = now;
+      waveGain[i] = Math.min(1, 0.64 + 0.12 * Math.log2(count));
+      animUntil = Math.max(animUntil, now + 2.2);
+      invalidate();
+    },
     setFollow(b) {
       rig.follow = b;
       invalidate();
     },
     setReducedMotion(b) {
       reduced = b;
+      if (b) waveAt.fill(NEVER);
       if (b) morph.dur = 0; // a running morph cuts to its end
       U.uReduced.value = b ? 1 : 0;
       rig.setReduced(b);

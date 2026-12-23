@@ -48,7 +48,7 @@ export type Brain = {
 
 const sec = (d: Date | string | null) => (d ? Math.floor(new Date(d).getTime() / 1000) : 0);
 const VAULT_MEMORY = MEMORY_PROJECT; // dream / memory_save notes live in this vault
-const shortName = (p: string) => p.split('/').filter(Boolean).at(-1) ?? p;
+const shortName = (p: string) => p.split('/').filter(Boolean).at(-1) ?? (p || 'ไม่ระบุโปรเจกต์');
 const LOG_DAYS = 7, LOG_MAX = 200;
 // dream run counters that may be published; the run id and batches[].candidates (fact text) never leave this file
 const DREAM_STATS = ['sessions', 'windows', 'batches', 'cards', 'ADD', 'NOOP', 'UPDATE', 'SUPERSEDE', 'pending_review'];
@@ -77,8 +77,9 @@ function salt(): string {
 }
 const pubId = (raw: string) => createHmac('sha256', salt()).update(raw).digest('base64url').slice(0, 10);
 
-export async function buildBrain(db: pg.Pool, mode: 'public' | 'local', since?: Date): Promise<Brain> {
+export async function buildBrain(db: pg.Pool, mode: 'public' | 'local', since?: Date, owner = false): Promise<Brain> {
   const pub = mode === 'public';
+  const detail = owner && !pub;
   const rawOf = new Map<string, string>(); // node id → raw key: the layout pins by raw key so public and local share coordinates
   const id = (raw: string) => {
     const v = pub ? pubId(raw) : raw;
@@ -89,9 +90,9 @@ export async function buildBrain(db: pg.Pool, mode: 'public' | 'local', since?: 
   const all = (await db.query(`
     SELECT s.id, s.tool, s.kind, s.session_id, s.project, s.status, s.hide_as,
            count(c.id)::int n, count(c.embedding)::int ne, min(c.ts) t0, max(c.ts) t1,
-           (SELECT left(t.text_redacted, 80) FROM turns t WHERE t.source_id = s.id AND t.role = 'user' ORDER BY t.seq LIMIT 1) first
+           (SELECT CASE WHEN $1 THEN t.text_redacted ELSE left(t.text_redacted, 80) END FROM turns t WHERE t.source_id = s.id AND t.role = 'user' ORDER BY t.seq LIMIT 1) first
     FROM sources s JOIN chunks c ON c.source_id = s.id -- empty sources (meta-only sessions) are not brain cells
-    GROUP BY s.id`)).rows;
+    GROUP BY s.id`, [detail])).rows;
   const sources = all.filter((s) => !PRIVATE_TOOLS.has(s.tool));
   // by turn, not chunk: chunk ids change on a re-chunk (turn uuids don't), and one turn can span several chunks
   const uses = new Map<string, number>((await db.query(`
@@ -130,7 +131,9 @@ export async function buildBrain(db: pg.Pool, mode: 'public' | 'local', since?: 
     // GitHub hub ('@github'), local moves non-cloned ones to their owner's hub ('@owner'); public keys are unchanged
     const raw = 'source:' + s.id + (h === homeOf(s) ? '' : pub ? '@github' : '@owner');
     const n: BrainNode = { id: id(raw), type, p: hub.id, n: s.n, t0: sec(s.t0), t1: sec(s.t1), u: uses.get(String(s.id)) ?? 0 };
-    if (!pub && type !== 'subagent' && !s.hide_as) { // hide_as: Claude-only by what it quoted, counts only (no prompt, no title)
+    if (detail) {
+      n.label = type === 'session' || type === 'subagent' ? (s.first || s.session_id || h) : String(s.session_id || h).replace(/^.*\/|\.md$/g, '');
+    } else if (!pub && type !== 'subagent' && !s.hide_as) { // hide_as: Claude-only by what it quoted, counts only (no prompt, no title)
       n.label = type === 'session' ? (s.first ?? s.session_id).replace(/\s+/g, ' ').slice(0, 60) : String(s.session_id).replace(/^.*\/|\.md$/g, '');
     }
     if (s.status === 'superseded') n.u = -1; // ponytail: viewer dims u<0; a real flag when there's a 2nd status

@@ -1,4 +1,4 @@
-// Nightly sem job (src/sem.ts): top-cosine pairs of visible nodes → a judge (here a fake, never :8080) → judged_pairs, and
+// Manual sem command (src/sem.ts): top-cosine pairs of visible nodes → a judge (here a fake, never :8080) → judged_pairs, and
 // edges kind 'sem' for rel ≠ none AND strength 3 only. Own throwaway schema; embeddings inserted directly.
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';

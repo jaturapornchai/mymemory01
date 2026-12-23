@@ -15,7 +15,7 @@ import { clearResolverCache, inferFactProject, resolveProjectInput } from './pro
 import { redact } from './redact.ts';
 import { aliasRe, conflictPairs, factTexts, type Flags, flagsFor, identityOf, locations, nearFacts, userSaid } from './accuracy.ts';
 import { fmStr, inheritKind, isEdited, isGlobalFact, isHis, MEMORY_VAULT, noteFid, parseNote, saveNote } from './notes.ts';
-import { dateRange, day, HIDDEN, hitLine, hitProject, isOtherProject, keepCmd, LABEL, layerOf, layers, type Origin, origins, originText, PAST, place, privateLabel, projectCatalogue, search, SEARCH_KINDS, snippet, type Hit, unfamiliar, hiddenNameMask } from './search.ts';
+import { dateRange, day, HIDDEN, hitLine, hitProject, hitProjectLabel, isOtherProject, keepCmd, LABEL, displayLayer, layers, type Origin, origins, originText, PAST, place, privateLabel, projectCatalogue, search, SEARCH_KINDS, snippet, type Hit, unfamiliar, hiddenNameMask } from './search.ts';
 import { type Assoc, associate, compete, findSynapsePath, proposals } from './synapse.ts';
 import { normalize, queryTerms, words } from './thai.ts';
 import { chunkIdMatch, getTokens, timeline } from './timeline.ts';
@@ -58,7 +58,8 @@ function logAccess(kind: 'search' | 'get' | 'related', rows: { id: string; turn_
 }
 
 // every tool reply passes here: rows indexed before a redact rule existed (or a sync that has not re-imported them yet) never leave raw
-export const text = (t: string) => ({ content: [{ type: 'text' as const, text: redact(t).text }] });
+// toWellFormed: a snippet can cut an emoji in half, and a strict JSON client (Codex: serde_json) rejects the whole reply
+export const text = (t: string) => ({ content: [{ type: 'text' as const, text: redact(t).text.toWellFormed() }] });
 const OFFSITE = `memory-hub is off in this session: its model backend (${offsite}) is not Anthropic and MEMHUB_ANTHROPIC_ONLY=1 is set.`;
 /** Which AI app is calling (MCP clientInfo.name: claude-code, codex-mcp-client, gemini-cli-mcp-client, …). */
 const client = () => server.server.getClientVersion()?.name ?? 'unknown';
@@ -85,7 +86,7 @@ async function chunkOf(id: string, hide: string[]) {
 }
 
 const server = new McpServer({ name: 'memory-hub', version: '0.2.0' }, {
-  instructions: 'ลุงจืด’s shared memory. Search past work, rules and commands with memory_search before guessing. ' +
+  instructions: 'ลุงจืด’s shared memory. When a task depends on prior context, call memory_search first with focused keywords. Check project and date before reusing results. ' +
     'Cite id + src. Use memory_get only for missing detail. จำไว้ → memory_save, correction → replaces, อย่าพูดถึงอีก → mute.',
 });
 
@@ -93,7 +94,7 @@ server.registerTool(
   'memory_search',
   {
     description: 'Search chats, tool calls, notes, GitHub history and facts before project decisions or R0/R1. ' +
-      'Thai time. ✓ใช้ได้ current, บันทึก evidence only, ✗เลิกใช้ obsolete, ⚠CONFLICT check dates and ask if unclear. ' +
+      'Thai time. ✓ใช้ได้ current (global only if project unknown), บันทึก evidence only, ✗เลิกใช้ obsolete. Resolve ⚠CONFLICT before acting. ' +
       '↳ source chat, AI-only unconfirmed. Cite [id] and src. Reuse matches before fetching more.' +
       (process.env.MEMHUB_ASSOC === '1' ? ' ⇢ linked = related, not a match.' : ''),
     inputSchema: {
@@ -142,7 +143,7 @@ server.registerTool(
     if (id?.fid && !kind && id.aliases.some((a) => aliasRe(a).test(query))) {
       const at = hits.findIndex((h) => h.fid === id.fid && h.kind !== 'card');
       const top = at >= 0 ? hits.splice(at, 1)[0] : (await db.query(`SELECT c.id, c.turn_uuid, c.ts, c.project, c.session_id, c.ctx_header header, c.text,
-          s.status, s.tool, s.kind src_kind, 0 uses, NULL::timestamptz last, f.fid, f.kind, f.project fact_project, f.related_projects, f.superseded_by, f.review_target,
+          s.status, s.tool, s.kind src_kind, 0 uses, NULL::timestamptz last, f.fid, f.kind, f.project fact_project, f.scope fact_scope, f.related_projects, f.superseded_by, f.review_target,
           NULL::text[] changed_to, NULL::text[] ev_of FROM facts f JOIN chunks c ON c.source_id = f.source_id JOIN sources s ON s.id = f.source_id
           WHERE f.fid = $1 ORDER BY c.seq_from, c.id LIMIT 1`, [id.fid])).rows[0];
       if (top) { hits.unshift({ ...top, score: hits[0]?.score ?? 1 }); if (at < 0 && hits.length > (n ?? 6)) hits.pop(); }
@@ -188,7 +189,7 @@ const whatOf = (h: Pick<Hit, 'kind' | 'tool' | 'project' | 'session_id' | 'src_k
 const ASSOC_LINE = 220;
 function assocLine(r: Assoc, query: string, inSearch = true, currentProject?: string): string {
   const c = r.chunk, fact = c.fid && c.kind !== 'card';
-  const proj = projectName(hitProject(c)) || 'global';
+  const proj = hitProjectLabel(c);
   const outTag = isOtherProject(c, currentProject, query) ? `นอกโปรเจกต์ (เคยคุยใน "${proj}"): ` : '';
   const head = `${inSearch ? '⇢ linked ' : ''}[${idOf(c)}] ${day(c.ts)} ${proj} ${whatOf(c)}` +
     `${c.status === 'superseded' ? ' OLD' : ''} · ${inSearch ? `via [${r.via}] ` : ''}${r.kind}: ${outTag}`;
@@ -330,9 +331,9 @@ export function briefLine(h: Hit, query: string, cost: Map<string, number>, o?: 
   const ev = h.evidence?.length ? ` ↳[${h.evidence[0].id}]${h.evidence.length > 1 ? `+${h.evidence.length - 1}` : ''}` : '';
   // brief = cheap: the src tag names the app/kind of a raw hit (what is dropped) and a fact's tag goes without date / ×N
   const src = o ? ` src ${o.tag}${o.ai ? ' AI-only' : ''}` : '';
-  const proj = projectName(hitProject(h)) || 'global';
+  const proj = hitProjectLabel(h);
   const outTag = isOtherProject(h, currentProject, query) ? `นอกโปรเจกต์ (เคยคุยใน "${proj}"): ` : '';
-  const head = `[${idOf(h)}] ${day(h.ts)} ${proj} ${LABEL[h.layer ?? layerOf(h)]}${o && !h.kind ? '' : ` ${what}`}${flag}${h.why ? ` (${h.why})` : ''}${tags}${src}` +
+  const head = `[${idOf(h)}] ${day(h.ts)} ${proj} ${LABEL[displayLayer(h)]}${o && !h.kind ? '' : ` ${what}`}${flag}${h.why ? ` (${h.why})` : ''}${tags}${src}` +
     ` ≈${cost.get(h.id) ?? '?'}t${ev}: ${outTag}`;
   return (head + passage(fact ? factBody(h.text) : h.text, fact ? '' : query, 100)).slice(0, BRIEF_LINE);
 }

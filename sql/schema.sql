@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS edges (
 );
 CREATE INDEX IF NOT EXISTS edges_b ON edges (b);
 
--- Pairs the local Gemma judged for an edge of kind sem (src/sem.ts, nightly): every verdict, none too, so a pair is judged once;
+-- Pairs the local Gemma judged for an edge of kind sem (src/sem.ts, manual CLI): every verdict, none too, so a pair is judged once;
 -- a deleted source drops its rows like its edges.
 CREATE TABLE IF NOT EXISTS judged_pairs (
   a          bigint NOT NULL REFERENCES sources ON DELETE CASCADE,

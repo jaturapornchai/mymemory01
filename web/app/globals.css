@@ -1467,3 +1467,79 @@ html[data-tier='low'] .pill {
     display: none;
   }
 }
+
+/* The activity label stays inside the free corner of the map without moving the camera insets. */
+.activity-notice {
+  --signal: #6ed7ff;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  color: var(--text);
+  background: var(--surface-solid);
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  padding: 6px 14px;
+  font-size: 14px;
+  line-height: 22px;
+  font-variant-numeric: tabular-nums;
+}
+.activity-notice[data-kind='get'] { --signal: #bea5ff; }
+.activity-notice[data-kind='related'] { --signal: #ffc86e; }
+.activity-notice[data-kind='sync'] { --signal: #6effbe; }
+.activity-notice i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--signal);
+  box-shadow: 0 0 10px var(--signal);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .activity-notice { animation: activity-in 3.2s ease both; }
+  @keyframes activity-in {
+    0%, 100% { opacity: 0; transform: translateY(5px); }
+    10%, 84% { opacity: 1; transform: translateY(0); }
+  }
+}
+
+.hud-header__tools .access { white-space: nowrap; text-decoration: none; }
+@media (max-width: 580px) {
+  .hud-header:has(.access) .brand__title, .hud-header:has(.access) .brand__sub { display: none; }
+  .hud-header__tools .access { font-size: 13px; padding-inline: 9px; }
+}
+
+.details:has(.read-memory) .card__title, .tooltip .card__title {
+  max-height: 18dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.details__actions { flex-wrap: wrap; }
+.reader {
+  width: min(780px, 94vw);
+  max-width: 94vw;
+  max-height: 86dvh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  color: var(--text);
+  background: var(--bg);
+  overflow: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
+  user-select: text;
+  font: inherit;
+}
+.reader::backdrop { background: rgba(3, 8, 20, .76); }
+.reader header { display: flex; gap: 10px; align-items: center; padding: 14px 18px; position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--border-strong); }
+.reader header strong { flex: 1; }
+.reader section { padding: 14px clamp(16px, 3vw, 30px) 26px; }
+.reader article { padding-block: 14px; border-bottom: 1px solid var(--border-strong); }
+.reader h3 { margin: 0 0 8px; font-size: 15px; color: var(--accent); }
+.reader time { color: var(--text-2); font-size: 13px; font-weight: 400; }
+.reader__text { font-size: 16px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reader input, .reader__row { width: 100%; text-align: left; padding: 12px; color: inherit; background: var(--surface-solid); font: inherit; border: 1px solid var(--border-strong); border-radius: 12px; }
+.reader__row { display: grid; gap: 4px; margin-bottom: 8px; cursor: pointer; }
+.reader__row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reader__row:hover { border-color: var(--accent); }

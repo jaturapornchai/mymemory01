@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { isBrain, type Brain } from './brain';
+import { ownerView, viewerFetch, leaveOwner } from './viewer';
 import { BrainStore } from './store';
 
 // Build-time. Empty = same-origin static snapshot only.
@@ -9,7 +10,7 @@ const DATA_URL = (process.env.NEXT_PUBLIC_DATA_URL ?? '').replace(/\/+$/, '');
 export type DataStatus = 'loading' | 'live' | 'snapshot' | 'error';
 
 async function getBrain(url: string): Promise<Brain> {
-  const r = await fetch(url, { cache: 'no-store' });
+  const r = await viewerFetch(url);
   if (!r.ok) throw new Error(`${url}: ${r.status}`);
   const j: unknown = await r.json();
   if (!isBrain(j)) throw new Error(`${url}: not a brain export`);
@@ -29,6 +30,9 @@ export function useBrainData() {
 
   useEffect(() => {
     let stopped = false;
+    const owner = ownerView();
+    const restore = (event: PageTransitionEvent) => { if (event.persisted) leaveOwner(); };
+    if (owner) window.addEventListener('pageshow', restore);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failures = 0; // a static snapshot has no feed.json: back off instead of 404-ing every 10 s
     const apply = (b: Brain, kind: 'graph' | 'feed') => {
@@ -40,7 +44,7 @@ export function useBrainData() {
     const poll = async () => {
       if (!document.hidden) {
         try {
-          apply(await getBrain(`${DATA_URL || '.'}/feed.json?t=${Date.now()}`), 'feed');
+          apply(await getBrain(`${owner ? '.' : DATA_URL || '.'}/feed.json?t=${Date.now()}`), 'feed');
           failures = 0;
           if (!stopped) setStatus('live');
         } catch {
@@ -58,7 +62,7 @@ export function useBrainData() {
         if (!stopped) setStatus('error');
         return;
       }
-      if (DATA_URL) {
+      if (!owner && DATA_URL) {
         try {
           const g = await getBrain(`${DATA_URL}/graph.json?t=${Date.now()}`);
           if (!stopped && g.at > store.at) apply(g, 'graph');
@@ -71,6 +75,7 @@ export function useBrainData() {
     })();
 
     return () => {
+      window.removeEventListener('pageshow', restore);
       stopped = true;
       clearTimeout(timer);
     };

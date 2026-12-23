@@ -16,11 +16,11 @@ const { indexVault } = await import('../src/obsidian.ts');
 const { consolidate, hubName } = await import('../src/dream.ts');
 
 const db = connect('rw');
-type O = { at?: string; his?: boolean; global?: boolean; status?: string; superseded_by?: string; review_target?: string };
+type O = { project?: string; at?: string; his?: boolean; global?: boolean; status?: string; superseded_by?: string; review_target?: string };
 /** his = no chat behind it (a memory_save note); otherwise a dreamed fact citing a turn that is not his = AI-only. */
 function fact(fid: string, kind: string, text: string, o: O = {}) {
   const at = `${o.at ?? '2026-10-01'}T03:00:00Z`;
-  writeNote(`facts/plbk/${fid}.md`, { memhub: 'fact', id: fid, kind, scope: o.global ? 'global' : 'project', ...(o.global ? {} : { project: 'd:/plbk' }),
+  writeNote(`facts/plbk/${fid}.md`, { memhub: 'fact', id: fid, kind, scope: o.global ? 'global' : 'project', ...(o.global ? {} : { project: o.project ?? 'd:/plbk' }),
     status: o.status ?? 'active', valid_at: at, created_at: at, md5: md5(text), ...(o.his ? {} : { source_uuids: [`u-${fid}`], run: 'r1' }),
     ...(o.superseded_by ? { superseded_by: o.superseded_by } : {}), ...(o.review_target ? { review_target: o.review_target } : {}) }, `${text}\n`);
 }
@@ -66,9 +66,9 @@ test('hub = playbook: each current item in its section, every line [fid] day ค
   assert.match(dont, new RegExp(`- \\[${F.dont}\\] 2026-10-01 คำลุงจืด — plbktest: ห้าม push`));
   assert.match(pref, new RegExp(`- \\[${F.pref}\\] 2026-10-01 AI-only — plbktest: ลุงจืดชอบ`));
   assert.match(how, new RegExp(`- \\[${F.howto}\\] 2026-10-01 AI-only — plbktest: deploy zorba`));
-  for (const id of [F.pick, F.port2, F.c2]) assert.match(know, new RegExp(`- \\[${id}\\] `), id);
+  for (const id of [F.pick, F.port2]) assert.match(know, new RegExp(`- \\[${id}\\] `), id);
   const main = rules + dont + pref + know + how;
-  for (const id of [F.port1, F.oldHost, F.c1, F.a1, F.a2, F.pend, F.glob]) assert.doesNotMatch(main, new RegExp(id), id);
+  for (const id of [F.port1, F.oldHost, F.c1, F.c2, F.a1, F.a2, F.pend, F.glob]) assert.doesNotMatch(main, new RegExp(id), id);
   assert.doesNotMatch(rules, new RegExp(F.dont));
   for (const l of b.split('\n').filter((x) => /^\s*- \[/.test(x))) assert.match(l, /^\s*- \[[FS][0-9a-f]{8}\] \d{4}-\d{2}-\d{2} (คำลุงจืด|AI-only|การ์ดเซสชัน)/, l);
 });
@@ -78,9 +78,30 @@ test('replaced → its replacement; unresolved conflicts and pending proposals �
   assert.match(old, new RegExp(`- \\[${F.port1}\\] 2026-09-02 AI-only — plbktest: zorba ใช้พอร์ต 7001 → ใช้ \\[${F.port2}\\] แทน`), b);
   assert.match(old, new RegExp(`- \\[${F.c1}\\] 2026-09-01 คำลุงจืด — [^\\n]* → น่าจะเลิกใช้: \\[${F.c2}\\] 2026-09-20 ใหม่กว่า 19 วัน`));
   assert.match(old, new RegExp(`- \\[${F.oldHost}\\] 2026-09-10 AI-only — [^\\n]* → น่าจะเลิกใช้: \\[${F.pick}\\] 2026-10-05 บอกว่า old-zorba\\.example เลิกใช้แล้ว`));
+  assert.match(ask, new RegExp(F.c2), 'the newer side stays in review while the conflict is active');
   // his older fact vs an AI-only one 19 days newer: no verdict, he decides
   assert.match(ask, new RegExp(`- \\[${F.a2}\\] 2026-09-20 AI-only — [^\\n]*ขัดกันเรื่อง blobsys กับ:\\n\\s+- \\[${F.a1}\\] 2026-09-01 คำลุงจืด — `), b);
   assert.match(ask, new RegExp(`- \\[${F.pend}\\] 2026-10-01 AI-only — [^\\n]*AI เสนอให้แทน \\[${F.rule}\\]`));
+});
+
+test('same folder name on different paths keeps the original hub as a directory, never a rule source', async () => {
+  const owners = ['d:/teamone/common', 'd:/teamtwo/common'];
+  for (const [i, project] of owners.entries())
+    fact('Fbe00000' + i, 'rule', 'isolatedrule' + i, { project, his: true });
+  await indexVault(db, MEMORY_VAULT);
+  await consolidate(db);
+  const before = hub('common');
+  assert.doesNotMatch(before, /isolatedrule/);
+  const links = [...before.matchAll(/\[\[([^\]]+)\]\]/g)].map(m => m[1]);
+  assert.equal(new Set(links).size, 2);
+  for (const [i, project] of owners.entries()) {
+    assert.ok(before.includes(project));
+    const leaf = readFileSync(join(MEMORY_VAULT, 'hubs', links[i] + '.md'), 'utf8');
+    assert.ok(leaf.includes('isolatedrule' + i));
+    assert.ok(!leaf.includes('isolatedrule' + (1 - i)));
+  }
+  await consolidate(db);
+  assert.equal(hub('common'), before);
 });
 
 test('global rules live in the global hub; a project hub points there', () => {

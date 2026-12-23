@@ -12,9 +12,10 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const tmp = mkdtempSync(join(tmpdir(), 'memhub-correct-'));
 const SCHEMA = `memhub_correct_test_${process.pid}`;
-const ENV: Record<string, string> = { ...(process.env as Record<string, string>), MEMHUB_PG_SCHEMA: SCHEMA, MEMHUB_MEMORY_VAULT: join(tmp, 'vault'),
+const ENV: Record<string, string> = { ...(process.env as Record<string, string>), MEMHUB_PG_SCHEMA: SCHEMA, MEMHUB_RERANK_URL: '', MEMHUB_MEMORY_VAULT: join(tmp, 'vault'),
   MEMHUB_VAULTS: '', MEMHUB_NO_REINDEX: '1' };
-for (const k of ['MEMORY_HUB_INTERNAL', 'MEMHUB_ANTHROPIC_ONLY', 'MEMHUB_PRIVATE_SOURCES', 'ANTHROPIC_BASE_URL']) delete ENV[k];
+for (const k of ['MEMORY_HUB_INTERNAL', 'MEMHUB_ANTHROPIC_ONLY', 'ANTHROPIC_BASE_URL']) delete ENV[k];
+ENV.MEMHUB_PRIVATE_SOURCES = '1'; // '1', not unset: db.ts loads .env, whose MEMHUB_PRIVATE_SOURCES=0 would come back (also in child processes)
 Object.assign(process.env, ENV);
 const { connect, ROOT } = await import('../src/db.ts');
 const { normProject } = await import('../src/importer.ts');

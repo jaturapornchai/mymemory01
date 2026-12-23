@@ -10,10 +10,12 @@ import { join } from 'node:path';
 const tmp = mkdtempSync(join(tmpdir(), 'memhub-daterange-'));
 const SCHEMA = `memhub_daterange_test_${process.pid}`;
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 process.env.MEMHUB_MEMORY_VAULT = join(tmp, 'vault');
 process.env.MEMHUB_VAULTS = '';
 process.env.MEMHUB_NO_REINDEX = '1';
 process.env.MEMORY_HUB_INTERNAL = '1';
+process.env.MEMHUB_PRIVATE_SOURCES = '1'; // before db.ts loads .env, which may switch them off
 const { connect, ROOT } = await import('../src/db.ts');
 const { indexFile, indexToolFile } = await import('../src/importer.ts');
 const { writeNote, md5, MEMORY_VAULT } = await import('../src/notes.ts');

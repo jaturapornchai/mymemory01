@@ -138,12 +138,12 @@ test('parse: junk-only transcript → null', async () => {
   assert.equal(await ag.parse(p), null);
 });
 
-test('parse: memory stays bounded by kept text, not tool outputs (64 MB transcript, 32 MB heap)', () => {
+test('parse: memory stays bounded by kept text, not tool outputs (128 MB transcript, 48 MB heap)', () => {
   const p = join(T, 'big', A, 'transcript.jsonl'), out = 'y'.repeat(1 << 20);
-  put(p, [...Array.from({ length: 64 }, (_, i) => st(i, 'GENERIC', { content: out })), st(64, 'USER_INPUT', { content: req('hi') })].join('\n'));
+  put(p, [...Array.from({ length: 128 }, (_, i) => st(i, 'GENERIC', { content: out })), st(128, 'USER_INPUT', { content: req('hi') })].join('\n'));
   const code = `const m = await import(${J(new URL('../src/tools/antigravity.ts', import.meta.url).href)});
     console.log((await m.parse(${J(p)})).msgs.length);`;
-  const r = spawnSync(process.execPath, ['--max-old-space-size=32', '--input-type=module', '-e', code], { encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--max-old-space-size=48', '--input-type=module', '-e', code], { encoding: 'utf8' });
   assert.equal(r.stdout.trim(), '1', r.stderr.slice(0, 300));
   rmSync(join(T, 'big'), { recursive: true });
 });

@@ -68,12 +68,12 @@ test('brain-serve --share: nothing without the link token; the link sets the coo
       const r = await call('/search?q=%1B%5B2Jhi', cookie);
       assert.deepEqual([r.status, r.body], [500, 'error'], `search ${i}`);
     }
-    assert.ok(out.includes('"\\u001b[2Jhi"') && !out.includes('\u001b'), 'a friend\'s question reaches the console quoted, no raw escape');
+    assert.ok(!out.includes('[2Jhi') && !out.includes('wifi') && !out.includes('openai'), 'never log search text or rejected questions');
   } finally { p.kill(); }
 });
 
 // --open (memory.bcaicloud.com behind Caddy, ลุงจืด 2026-10-08: anyone may play): no token, the --share guards stay
-test('brain-serve --open: no token needed, /live.json empty, secret questions refused, Host guard first', async () => {
+test('brain-serve --open: no token needed, /live.json contains no raw calls, public search disabled, Host guard first', async () => {
   const op = await freePort();
   const call = (path: string, host = `127.0.0.1:${op}`) => new Promise<{ status: number; body: string }>((resolve, reject) => {
     request({ host: '127.0.0.1', port: op, path, headers: { host } }, (res) => {
@@ -88,7 +88,43 @@ test('brain-serve --open: no token needed, /live.json empty, secret questions re
       p.on('exit', (c) => reject(new Error(`brain-serve exited ${c}`)));
     });
     assert.deepEqual(JSON.parse((await call('/live.json')).body).calls, []);
-    assert.deepEqual(Object.values(await call(`/search?q=${encodeURIComponent('api key ของ openai')}`)), [422, 'secret']);
+    assert.equal((await call('/search?q=memoryhub')).status, 403);
+    assert.equal((await call('/?owner=1')).status, 303);
+    const origin = 'https://memory.bcaicloud.com';
+    const login = await fetch(`http://127.0.0.1:${op}/auth/login`);
+    assert.equal(login.headers.get('cache-control'), 'private, no-store');
+    assert.equal(login.headers.get('x-frame-options'), 'DENY');
+    if (login.status === 200) {
+      const cookie = login.headers.get('set-cookie') ?? '';
+      assert.ok(cookie.startsWith('__Host-mh-login=') && cookie.includes('Secure; HttpOnly; SameSite=Strict'));
+      const html = await login.text();
+      assert.ok(html.includes('accounts.google.com/gsi/client') && !html.includes('@'));
+      const second = await fetch(`http://127.0.0.1:${op}/auth/login`, { headers: { cookie: cookie.split(';')[0] } });
+      const nextHtml = await second.text();
+      const flow = html.match(/nonce:'([\w-]+)'/)?.[1];
+      assert.ok(flow && !nextHtml.includes(flow));
+      assert.ok(second.headers.get('set-cookie')?.split(';')[0] === cookie.split(';')[0], 'another tab must not invalidate the first');
+      const rejected = await fetch(`http://127.0.0.1:${op}/auth/google`, {
+        method: 'POST', headers: { origin, cookie: cookie.split(';')[0], 'x-memory-flow': flow }, body: 'invalid',
+      });
+      assert.equal(rejected.status, 403);
+      assert.ok(!rejected.headers.get('set-cookie')?.includes('__Host-mh-session='));
+      assert.equal(await rejected.text(), 'invalid');
+      const expired = await fetch(`http://127.0.0.1:${op}/auth/google`, {
+        method: 'POST', headers: { origin, cookie: cookie.split(';')[0], 'x-memory-flow': flow }, body: 'invalid',
+      });
+      assert.equal(expired.status, 403);
+      assert.equal(await expired.text(), 'expired');
+    } else {
+      assert.equal(login.status, 503);
+      assert.equal(await login.text(), '');
+    }
+    for (const path of ['/owner/graph.json', '/owner/feed.json', '/owner/live.json', '/owner/search', '/owner/usage', '/owner/turns']) {
+      const denied = await fetch(`http://127.0.0.1:${op}${path}`, { headers: { cookie: '__Host-mh-session=invalid' } });
+      assert.equal(denied.status, 401);
+      assert.equal(denied.headers.get('cache-control'), 'private, no-store');
+      assert.equal(await denied.text(), '');
+    }
     assert.deepEqual(Object.values(await call('/graph.json')), [500, 'error'], 'no database: no error text');
     assert.equal((await call('/live.json', `evil.example:${op}`)).status, 403);
     assert.equal((await call('/no-such-file-here')).status, 404, 'the 404 page answers 404, not 200');

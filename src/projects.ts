@@ -287,12 +287,13 @@ function pathToCanonical(rawPath: string, cat: Catalogue): string {
   return bySlug ?? '';
 }
 
+const PROJECT_PATH = /\b([A-Za-z]:[\\/][^\s"'`<>|*?,;()[\]{}\u0E00-\u0E7F]+)/g;
+
 /** Extract project references from explicit filesystem paths in text, tagging whether each is a contrast/KMS reference. */
 export function extractPathProjects(text: string, cat: Catalogue): { positive: string[]; all: string[] } {
   const cleanText = text.replace(/\b[a-z][\w+.-]*:\/\/\S+/gi, ' ');
   const positive: string[] = [], all: string[] = [];
-  const re = /\b([A-Za-z]:[\\/][^\s"'`<>|*?,;()[\]{}\u0E00-\u0E7F]+)/g;
-  for (const m of cleanText.matchAll(re)) {
+  for (const m of cleanText.matchAll(PROJECT_PATH)) {
     const canon = pathToCanonical(m[1], cat);
     if (!canon) continue;
     if (!all.includes(canon)) all.push(canon);
@@ -421,7 +422,8 @@ export async function inferFactProject(
   const cwdSlug = slugKey(cwdName);
   const headLow = `${title}\n${content.split('\n')[0] ?? ''}`.toLowerCase();
   const namesCwdInHead = !!cwdCanon && (paths.positive[0] === cwdCanon || (cwdName.length >= 4 && (headLow.includes(cwdName) || slugKey(headLow).includes(cwdSlug))));
-  const mentionsMemoryHub = /\bmem(?:ory[-_]?)?hub\b/i.test(fullText);
+  // A KMS path under the checkout does not name MemoryHub as the subject.
+  const mentionsMemoryHub = paths.positive.includes(cwdCanon) || /\bmem(?:ory[-_]?)?hub\b/i.test(fullText.replace(PROJECT_PATH, ' '));
 
   let project = cwdCanon;
   if (!cwdCanon) {

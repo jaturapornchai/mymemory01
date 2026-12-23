@@ -1,11 +1,12 @@
-// Hybrid keyword search, fused with RRF (k=60) in SQL (the keyword legs run while Ollama embeds the query):
+// Hybrid keyword search, fused with RRF (k=60) in SQL (the keyword legs run while the local model embeds the query):
 //  - words list: candidates = chunks containing any RARE query term, scored by Σ IDF of matched terms (BM25-lite)
 //  - bigram list: short Thai/digit runs as exact phrases (ภ.ง.ด.53, ภงด, short words ICU mangles)
-//  - vector list: bge-m3 cosine via HNSW (skipped if Ollama is down → keyword-only, never an error)
+//  - vector list: bge-m3 cosine via HNSW (skipped if the embedding service is down → keyword-only, never an error)
 // then priors and a soft boost for relative time in the query (timeWindow)
 import type pg from 'pg';
 import { embedQuery, toVec, type EmbedFallback } from './embed.ts';
 import { PRIVATE_TOOLS } from './guard.ts';
+import { crossScores, rerankReady } from './rerank.ts';
 import { activeAt, claim, extractTargets, factAt, hasOverrideProof, missingPaths, sameSetting } from './accuracy.ts';
 import { catchAll, CMD_LINE, projectName, projectTree, sameTree } from './importer.ts';
 import { resolveProjectInput, slugKey } from './projects.ts';
@@ -14,7 +15,7 @@ import { bigramQuery, normalize, queryTerms, words } from './thai.ts';
 export type Hit = {
   id: string; turn_uuid: string; ts: Date | null; project: string; session_id: string; header: string; text: string; score: number;
   uses: number; last: Date | null; status: string | null;                                     // recalls by distinct sessions
-  fid: string | null; kind: string | null; fact_project: string | null; related_projects?: string[] | null; superseded_by: string | null; review_target: string | null;
+  fid: string | null; kind: string | null; fact_project: string | null; fact_scope?: 'global' | 'project' | null; related_projects?: string[] | null; superseded_by: string | null; review_target: string | null;
   in_project_family?: boolean;             // false = substring match outside the explicitly selected project's family
   changed_to: string[] | null;                                     // raw chat whose fact was later superseded: the current end(s) of the chain
   src_kind: string;                        // main | subagent | headless | note | daily | doc
@@ -51,7 +52,7 @@ export function unfamiliar(s?: Signal): boolean {
   return lin(UNFAMILIAR) < 0 || (s.h === 1 && lin(UNFAMILIAR_NAMED) + UNFAMILIAR_NAMED.agree * (s.agree ?? 0) + UNFAMILIAR_NAMED.pun * (s.pun ?? 0) < 0);
 }
 export type ProjectFilter = Awaited<ReturnType<typeof resolveProjectInput>>;
-export type Result = { hits: Hit[]; semantic: boolean; fallbackReason?: EmbedFallback; qvec?: string | null; signal?: Signal; explain?: Explain; projectFilter?: ProjectFilter }; // semantic=false → vector leg skipped (keyword-only); qvec = the query embedding (halfvec text)
+export type Result = { hits: Hit[]; semantic: boolean; fallbackReason?: EmbedFallback; qvec?: string | null; signal?: Signal; explain?: Explain; projectFilter?: ProjectFilter; reranked?: boolean }; // semantic=false → vector leg skipped (keyword-only); qvec = the query embedding (halfvec text)
 // before: hide chunks newer than this, from every app; also the recency anchor (eval: the frozen clock).
 // own: hide only the caller's own live session — chunks newer than own.since from sources of own.tool in own.project;
 //   other apps and the same app's other projects stay findable (before would hide them too).
@@ -76,6 +77,7 @@ export type Explain = { corpus: number; time: { from: string | null; to: string 
 // (the server: hot bge-m3 query ≈ 360 ms on 2 cores) needs more, or every search is keyword-only: MEMHUB_EMBED_WAIT_MS=1500.
 const EMBED_TIMEOUT_MS = Number(process.env.MEMHUB_EMBED_WAIT_MS) || 600;
 const PER_SESSION = 3;       // diversity: a long session must not fill every slot (eval: 3 keeps R@10 = uncapped, 2 costs ~5 pts)
+const RERANK_TOP = 30, RERANK_CHARS = 400; // cross-encoder input: every row at limit ≤ 10 × text around the query (eval: 12 rows found fewer answers; 800 chars or the header added nothing)
 
 // Bounded priors on the RRF score (RRF gaps between neighbouring ranks are only ~2-3 %, so they must stay mild):
 //   final = max(base, base of its source chats) · (1 + τ)^tier,   base = rrf · proj · (1 + β·p) · status
@@ -110,6 +112,10 @@ export const RANK = {
   daily: Number(process.env.MEMHUB_RANK_DAILY ?? -1),         // tier of daily notes (daily.ts): below chats
   foldDup: Number(process.env.MEMHUB_RANK_FOLD_DUP ?? 0.5), // a source chat repeating ≥ this share of its fact (char 5-grams) folds
   inProject: Number(process.env.MEMHUB_RANK_IN_PROJECT ?? 3.0), // currentProject match boost
+  semanticLead: 0.9, // RRF flattens the first few ranks. Restore a decaying advantage for the nearest vectors.
+  replacement: 1.8, // only when current and independently supported by the query
+  cross: Number(process.env.MEMHUB_RANK_CROSS ?? 4), // neural reranker (MEMHUB_RERANK_URL): a top row × (1 + cross · σ(relevance logit)); eval: 1 < 2 < 4 ≈ 8
+  consensus: 1.4, // a project supported by both keyword and fused results
   namedProject: Number(process.env.MEMHUB_RANK_NAMED_PROJECT ?? 1.5), // explicit non-generic project named in query when currentProject is unset
   otherProject: Number(process.env.MEMHUB_RANK_OTHER_PROJECT ?? 0.35), // non-currentProject penalty (global/personal stay 1.0)
   opsCmd: Number(process.env.MEMHUB_RANK_OPS_CMD ?? 1.5),   // ops query: howto/rule facts and chats that ran commands
@@ -123,23 +129,25 @@ const isRepo = (h: Pick<Hit, 'tool' | 'session_id'>) => h.tool === 'github' && !
 const opsFactor = (r: Hit) => (isRepo(r) ? RANK.opsRepo
   : (r.fid && (r.kind === 'howto' || r.kind === 'rule')) || (!r.fid && CMD_LINE.test(r.text)) ? RANK.opsCmd : 1);
 
-const RULE_QUERY = /(?:กฎ|กติกา|ข้อห้าม|ข้อบังคับ|ห้าม|บังคับ|เพดาน|งบ(?:โฆษณา|รายวัน|รายเดือน)?|ขีดจำกัด|ลิมิต|ต้องไม่(?:เกิน)?|ไม่เกิน|\b(?:rules?|polic(?:y|ies)|budget|cap|limits?|must\s+not|never|forbid\w*|prohibit\w*)\b)/i;
-const BUDGET_CAP_CUE = /(?:งบ(?:โฆษณา|รายวัน|รายเดือน)?|เพดาน|ขีดจำกัด|ลิมิต|ไม่เกิน|\b(?:budget|cap|limits?|daily\s+spend)\b)/i;
-const BUDGET_CAP_OWN = /(?:งบ|เพดาน|ขีดจำกัด|ลิมิต|ไม่เกิน|สูงสุด|บาท\s*\/\s*(?:วัน|เดือน)|ต่อวัน|ต่อเดือน|\b(?:budget|cap|limits?|max(?:imum)?|daily\s+spend|thb\/day)\b)/i;
+const RULE_QUERY = /(?:กฎ|กติกา|ข้อห้าม|ข้อบังคับ|ห้าม|บังคับ|เพดาน|ขีดจำกัด|ลิมิต|ต้องไม่(?:เกิน)?|ไม่เกิน|\b(?:rules?|polic(?:y|ies)|budget|cap|limits?|must\s+not|never|forbid\w*|prohibit\w*)\b)/i;
+// งบ can straddle two words (ส่ง + บิล). Segment only if the substring occurs.
+const hasBudgetWord = (text: string) => text.includes('งบ') && words(text).some(w => /^งบ(?:ฯ|_|$)/.test(w));
+export const isRuleQuery = (text: string) => RULE_QUERY.test(text) || hasBudgetWord(text);
+const BUDGET_CAP_CUE = /(?:เพดาน|ขีดจำกัด|ลิมิต|ไม่เกิน|\b(?:budget|cap|limits?|daily\s+spend)\b)/i;
+const BUDGET_CAP_OWN = /(?:เพดาน|ขีดจำกัด|ลิมิต|ไม่เกิน|สูงสุด|บาท\s*\/\s*(?:วัน|เดือน)|ต่อวัน|ต่อเดือน|\b(?:budget|cap|limits?|max(?:imum)?|daily\s+spend|thb\/day)\b)/i;
 const PROHIBIT_CUE = /(?:ข้อห้าม|ห้าม|ต้องไม่|\b(?:must\s+not|never|forbid\w*|prohibit\w*)\b)/i;
 const PROHIBIT_OWN = /(?:ข้อห้าม|ห้าม|ต้องไม่|ไม่(?:ใช้|ให้|อนุญาต|เกี่ยว|ปน|แตะ)|เลิกใช้|ยกเลิก|อย่า|\b(?:must\s+not|do\s+not|don't|never|no\s+longer|forbid\w*|prohibit\w*|not\s+use)\b)/i;
 const ownRuleText = (t: string) => String(t ?? '').replace(/^D:\s*/, '').split('\n').filter((l) => !/^-\s+[a-z][a-z0-9_]*::\s+\[\[/i.test(l.trim())).join('\n');
-function ruleClaimFactor(r: Hit, query: string): number {
+function ruleClaimFactor(r: Hit, qBudget: boolean, qProhibit: boolean): number {
   if (!r.fid || (r.status ?? 'active') !== 'active' || (r as any).db_stale) return 1;
   const own = ownRuleText(r.text);
-  const qBudget = BUDGET_CAP_CUE.test(query), qProhibit = PROHIBIT_CUE.test(query);
   if (r.kind === 'rule') {
-    if (qBudget) return BUDGET_CAP_OWN.test(own) ? 1.35 : 1 / RANK.ruleBoost;
+    if (qBudget) return (BUDGET_CAP_OWN.test(own) || hasBudgetWord(own)) ? 1.35 : 1 / RANK.ruleBoost;
     if (qProhibit) return PROHIBIT_OWN.test(own) ? 1.25 : 1 / RANK.ruleBoost;
-    return RULE_QUERY.test(own) ? 1.2 : 1;
+    return isRuleQuery(own) ? 1.2 : 1;
   }
-  if (r.kind === 'decision' && qBudget && BUDGET_CAP_OWN.test(own)) return 1.25;
-  if (r.kind !== 'card' && RULE_QUERY.test(r.text) && !RULE_QUERY.test(own)) return 0.85; // matched rule cue only via trailing wikilink
+  if (r.kind === 'decision' && qBudget && (BUDGET_CAP_OWN.test(own) || hasBudgetWord(own))) return 1.25;
+  if (r.kind !== 'card' && isRuleQuery(r.text) && !isRuleQuery(own)) return 0.85; // matched rule cue only via trailing wikilink
   return 1;
 }
 
@@ -161,6 +169,11 @@ export function queryNamesProject(query: string | undefined, projName: string): 
 
 /** Effective project path of a hit: global facts have fact_project null/'' and must NOT inherit 'obsidian/memory-hub' from chunks.project. */
 export const hitProject = (h: Pick<Hit, 'fid' | 'fact_project' | 'project'>) => (h.fid ? h.fact_project ?? '' : h.project ?? '');
+
+// A missing project path is not evidence of global scope.
+export function hitProjectLabel(h: Pick<Hit, 'fid' | 'fact_project' | 'project' | 'fact_scope'>) {
+  return projectName(hitProject(h)) || (h.fid && h.fact_scope === 'project' ? 'ไม่ทราบโปรเจกต์' : 'global');
+}
 
 /** Substrings broaden retrieval only. An explicit filter outranks the caller's cwd and project names in the query. */
 export function inProjectFilter(h: Pick<Hit, 'project' | 'fact_project' | 'related_projects' | 'fid' | 'tool'>, filter: ProjectFilter): boolean {
@@ -204,7 +217,7 @@ const KW_FALLBACK_MAX_DF = Number(process.env.MEMHUB_KW_FALLBACK_MAX_DF ?? 0.5);
 // searches ×2): p50/p95 55/100 → 45/79 ms, keyword-only 46/94 → 36/69; eval tune vis@3–8 same, direct10 −1/88. 0 = no budget.
 const KW_DF_BUDGET = Number(process.env.MEMHUB_KW_DF_BUDGET ?? 4000);
 
-// Keyword legs, run while Ollama embeds the query: $1 words tsquery, $2 bigram tsquery, $3 project, $4 since, $5 before,
+// Keyword legs, run while the local model embeds the query: $1 words tsquery, $2 bigram tsquery, $3 project, $4 since, $5 before,
 // $6/$7 every query term's tsquery / IDF, $8 tools to hide, $9 until (exclusive end: dateRange), $10-$12 own (OWN).
 export const PF = (arrParam: string) => `pf AS (SELECT source_id FROM facts WHERE $3::text IS NOT NULL AND (
   CASE WHEN $3 = '__global__' THEN scope = 'global'
@@ -217,7 +230,8 @@ export const CHUNK_PF = (arrParam: string) => `($3::text IS NULL
 /** SQL: source ids a caller hiding tools ${p} must not see: those tools' sources and every source hidden like them (hide_as:
  *  importer.indexFile; fact/card notes dreamed from a chat hidden later: importer.hideDreamed, so no read-time join here —
  *  that one cost non-Claude keyword search +4 ms p50 in an ABAB run, tmp/privacy/ab.ts). */
-export const HIDDEN = (p: string) => `SELECT id FROM sources WHERE coalesce(hide_as, tool) = ANY(${p}::text[])`;
+// Only the authenticated web owner can read archived quotations. Actual private tools stay excluded.
+export const HIDDEN = (p: string, owner = false) => `SELECT id FROM sources WHERE ${owner ? 'tool' : 'coalesce(hide_as, tool)'} = ANY(${p}::text[])`;
 /** Reply-text mask for a caller hiding tools `hide`: a note hidden from it (importer.hideDreamed) can still be NAMED in visible
  *  text written before the hide — another note's [[<fid> <title>]], a session card's fact list, a hub or daily note — so its fid
  *  and the name after it (up to ] | … or the line end) become "?". ponytail: one query per reply; no hidden note = no-op. */
@@ -229,8 +243,8 @@ export async function hiddenNameMask(db: pg.Pool, hide: string[]): Promise<(s: s
   return (s) => s.replace(re, '?');
 }
 // hidden sources (PRIVATE_TOOLS for a non-Claude caller, or sources outside kind / asOf) leave every leg, so they never take one of its 60 candidate slots
-const HIDE = (p: string, kind: string, asOf: string) => `hide AS (
-  ${HIDDEN(p)}
+const HIDE = (p: string, kind: string, asOf: string, owner: boolean) => `hide AS (
+  ${HIDDEN(p, owner)}
   UNION ALL SELECT id FROM sources WHERE ${kind}::text IS NOT NULL AND (
     CASE ${kind}::text
       WHEN 'chat' THEN tool = 'obsidian'
@@ -242,8 +256,8 @@ const HIDE = (p: string, kind: string, asOf: string) => `hide AS (
 // SearchOpts.own: the caller's live session (newer than since, its project, its app) leaves every leg
 const OWN = (since: string, project: string, tool: string) => `(${since}::timestamptz IS NULL OR ts < ${since}
       OR project IS DISTINCT FROM ${project}::text OR source_id NOT IN (SELECT id FROM sources WHERE tool = ${tool}::text))`;
-const SQL_KEYWORD = `
-WITH ${PF('$16')}, ${HIDE('$8', '$13', '$14')},
+const SQL_KEYWORD = (owner: boolean) => `
+WITH ${PF('$16')}, ${HIDE('$8', '$13', '$14', owner)},
 w AS (
   SELECT id, row_number() OVER (ORDER BY s DESC, ts DESC) r, s FROM (
     SELECT id, ts, (SELECT sum(x.idf) FROM unnest($6::tsquery[], $7::float8[]) x(q, idf) WHERE wd @@ x.q) s
@@ -276,8 +290,8 @@ b AS (
 SELECT 'w' leg, id, r, s FROM w UNION ALL SELECT 'r', id, r, s FROM rl UNION ALL SELECT 'b', id, r, NULL FROM b`; // s: IDF of the query terms a chunk has (signal)
 
 // Run the filtered vector scan as soon as the embedding arrives, independently of the keyword scans.
-const SQL_VECTOR = `
-WITH ${PF('$12')}, ${HIDE('$6', '$10', '$11')}
+const SQL_VECTOR = (owner: boolean) => `
+WITH ${PF('$12')}, ${HIDE('$6', '$10', '$11', owner)}
 SELECT id, d, row_number() OVER (ORDER BY d) r FROM (
   SELECT id, embedding <=> $1::halfvec d FROM chunks
   WHERE embedding IS NOT NULL AND ${CHUNK_PF('$13')}
@@ -287,7 +301,7 @@ SELECT id, d, row_number() OVER (ORDER BY d) r FROM (
   ORDER BY embedding <=> $1::halfvec LIMIT 60) s`;
 
 // Fuse the three top-60 lists. Recheck source visibility in case a sync changed it between snapshots.
-const SQL = `
+const SQL = (owner: boolean) => `
 WITH w AS (SELECT * FROM unnest($1::text[], $2::bigint[]) x(id, r)),
 b AS (SELECT * FROM unnest($8::text[], $9::bigint[]) x(id, r)),
 v AS (SELECT * FROM unnest($4::text[], $10::float8[], $21::bigint[]) x(id, d, r)),
@@ -300,7 +314,7 @@ u AS (SELECT c.id, count(DISTINCT a.session) n, max(a.ts) last  -- recalls keyed
 x AS (
   SELECT c.id, c.turn_uuid, c.ts, c.project, c.session_id, c.ctx_header AS header, c.text, c.source_id, c.seq_from, c.seq_to,
          CASE WHEN $26::timestamptz IS NOT NULL AND s.status = 'superseded' THEN 'active' ELSE s.status END AS status, s.tool,
-         s.kind src_kind, coalesce(u.n, 0)::int uses, u.last, fa.fid, fa.kind, fa.project fact_project, fa.related_projects,
+         s.kind src_kind, coalesce(u.n, 0)::int uses, u.last, fa.fid, fa.kind, fa.project fact_project, fa.scope fact_scope, fa.related_projects,
          CASE WHEN $26::timestamptz IS NOT NULL THEN NULL ELSE fa.superseded_by END AS superseded_by, fa.review_target,
          fa.source_uuids, f.s rrf,
          EXISTS (SELECT 1 FROM state st WHERE $26::timestamptz IS NULL AND fa.fid IS NOT NULL AND st.k = 'stale:' || fa.fid) AS db_stale,
@@ -329,7 +343,7 @@ x AS (
               WHEN fa.kind IN ('decision', 'preference', 'fact', 'howto', 'insight') THEN (coalesce(fa.importance, 5) - 1) / 9.0 ELSE 0 END p_imp
   FROM f JOIN chunks c USING (id) JOIN sources s ON s.id = c.source_id
   LEFT JOIN u ON u.id = c.id LEFT JOIN facts fa ON fa.source_id = c.source_id
-  WHERE s.status IS DISTINCT FROM 'rejected' AND coalesce(s.hide_as, s.tool) <> ALL($15::text[])),
+  WHERE s.status IS DISTINCT FROM 'rejected' AND ${owner ? 's.tool' : 'coalesce(s.hide_as, s.tool)'} <> ALL($15::text[])),
 y AS (SELECT x.*, rrf * proj * (1 + $11::float8 * (1 - (1 - sa / (sa + 1)) * (1 - p_imp)))
                   * CASE status WHEN 'superseded' THEN $12::float8 WHEN 'pending' THEN $13::float8 ELSE 1 END
                   * CASE WHEN db_stale THEN $30::float8 ELSE 1 END
@@ -347,11 +361,12 @@ z AS (SELECT y.*, greatest(base, (SELECT max(e.base) FROM ev e WHERE e.fact_id =
                * CASE WHEN $32::boolean AND coalesce(y.status, 'active') = 'active' AND NOT y.db_stale AND y.kind = 'rule' THEN $33::float8 ELSE 1 END score,
              (SELECT array_agg(DISTINCT e.fact_id) FROM ev e WHERE e.raw_id = y.id) ev_of FROM y),
 sup AS (SELECT fx.fid, fx.superseded_by nxt, fx.source_uuids FROM facts fx JOIN sources sx ON sx.id = fx.source_id
-        WHERE sx.status = 'superseded' AND fx.superseded_by IS NOT NULL AND sx.id NOT IN (${HIDDEN('$15')})
+        WHERE sx.status = 'superseded' AND fx.superseded_by IS NOT NULL AND sx.id NOT IN (${HIDDEN('$15', owner)})
           AND ($26::timestamptz IS NULL OR (coalesce(fx.invalid_at, fx.expired_at) < $26::timestamptz
             AND EXISTS (SELECT 1 FROM facts fb WHERE fb.fid = fx.superseded_by AND fb.valid_at < $26::timestamptz))))
-SELECT y.id, y.turn_uuid, y.ts, y.project, y.session_id, y.header, y.text, y.status, y.src_kind, y.tool, y.uses, y.last, y.fid, y.kind, y.fact_project, y.related_projects,
+SELECT y.id, y.turn_uuid, y.ts, y.project, y.session_id, y.header, y.text, y.status, y.src_kind, y.tool, y.uses, y.last, y.fid, y.kind, y.fact_project, y.fact_scope, y.related_projects,
        y.superseded_by, y.review_target, y.score, y.ev_of, y.db_stale, (SELECT j FROM vs) vsig,
+       (y.fid IN (SELECT nxt FROM sup)) AS replacement,
        CASE WHEN y.tool <> 'obsidian' THEN (  -- a later-superseded fact annotates its source chats (search() down-ranks them)
          WITH RECURSIVE ch(fid, d) AS (       -- with the current END of each supersede chain (A → B → C: C, never the OLD B)
            SELECT nxt, 1 FROM sup WHERE source_uuids && (
@@ -383,6 +398,30 @@ export function dateRange(since?: string, until?: string, untilName = 'until'): 
 // everyday word (term_df ≤ 3× its chunks). Built from public chunks like term_df, so it is per pool and goes stale with it: refreshTermDf
 // drops it, and an hour's TTL covers a long-lived MCP process (the hourly refresh runs in another one). A failed build = no project named.
 type Named = { name: string; raw: string[] };
+// A unique name is a ranking hint only: never set the caller's identity or filter out other projects.
+export function inferredProject(query: string, catalogue: Named[]): string | undefined {
+  const matches = catalogue.filter(p => !GENERIC_PROJ_TOKS.has(p.name) && queryNamesProject(query, p.name));
+  return matches.length === 1 && matches[0].raw.length === 1 ? matches[0].name : undefined;
+}
+type Candidate = Hit & { db_stale?: boolean; replacement?: boolean };
+const currentCandidate = (h: Candidate) => (h.status ?? 'active') === 'active' && !h.changed_to && !h.db_stale;
+
+// Only reorder the leading six. A lexical match outside the shortlist is too weak to infer a project.
+function breakProjectTie(rows: Candidate[], keywords: { id: string }[]) {
+  const shortlist = rows.slice(0, 6);
+  const ids = new Set(shortlist.map(h => h.id));
+  const best = keywords.find(x => ids.has(x.id));
+  const lead = best && shortlist.find(h => h.id === best.id);
+  // A vault note (daily digest, hub) spans projects: its folder names none, as in SQL's proj factor.
+  if (!lead || !currentCandidate(lead) || (lead.tool === 'obsidian' && !lead.fid)) return;
+  const path = hitProject(lead);
+  if (catchAll(path) || GENERIC_PROJ_TOKS.has(projectName(path))) return;
+  for (const h of shortlist) {
+    if (hitProject(h) === path && currentCandidate(h)) h.score = Number(h.score) * RANK.consensus;
+  }
+  rows.splice(0, shortlist.length, ...shortlist.sort((a, b) => Number(b.score) - Number(a.score)));
+}
+
 const CATALOGUE = new WeakMap<pg.Pool, { at: number; p: Promise<Named[]> }>();
 const PRIV_CHUNKS = new WeakMap<pg.Pool, { at: number; n: number }>();
 const SQL_CATALOGUE = `SELECT c.name, c.raw, c.n, coalesce(d.ndoc, 0) df FROM (
@@ -420,7 +459,7 @@ async function projectPun(db: pg.Pool, cat: Promise<Named[]> | null, query: stri
   return { h: 1, pun: total ? rest.reduce((a, t, i) => a + (has[i] ? 0 : t.idf), 0) / total : 0 };
 }
 
-export async function search(db: pg.Pool, query: string, o: SearchOpts = {}): Promise<Result> {
+export async function search(db: pg.Pool, query: string, o: SearchOpts = {}, owner = false): Promise<Result> {
   const { since, until } = dateRange(o.since, o.until); // first: bad input fails before the embedder or the DB is asked
   const asOf = o.asOf ? dateRange(undefined, o.asOf, 'as_of').until : null;
   if (o.kind !== undefined && !(SEARCH_KINDS as readonly string[]).includes(o.kind)) {
@@ -435,7 +474,10 @@ export async function search(db: pg.Pool, query: string, o: SearchOpts = {}): Pr
   let fallbackReason: EmbedFallback | undefined;
   const vec = o.semantic === false ? null : o.qvec ? Promise.resolve(o.qvec) : embedQuery(query, EMBED_TIMEOUT_MS, true, (reason) => { fallbackReason = reason; })
     .then((e) => e && toVec(e));
-  const cat = vec && o.tier !== 0 ? projectCatalogue(db) : null; // Signal.h/pun are read with a vector signal only; dream's lookup (tier 0) reads neither. Overlaps the stats query below
+  const historical = PAST.test(query) || !!(asOf || o.since || o.until || tw.from);
+  const rerank = o.tier !== 0 && !historical;
+  const infer = rerank && !o.project && !o.currentProject;
+  const cat = infer || (vec && o.tier !== 0) ? projectCatalogue(db) : null;
   // One parallel wave: corpus stats/df/stems + project/currentProject resolution (overlapping embedQuery and projectCatalogue).
   // Corpus stats leave PRIVATE_TOOLS out (here and in term_df): Claude-only data never shifts another app's ranking.
   const latin = terms.filter((t) => LATIN.test(t.key)).map((t) => t.key);
@@ -456,9 +498,9 @@ export async function search(db: pg.Pool, query: string, o: SearchOpts = {}): Pr
               coalesce((SELECT json_agg(w) FROM st WHERE NOT EXISTS (SELECT 1 FROM term_df WHERE word IN (st.w, st.s))
                 AND length(coalesce(st.s, st.w)) >= 3
                 AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.words @@ to_tsquery('simple', quote_literal(coalesce(st.s, st.w)) || ':*')
-                  AND c.source_id NOT IN (SELECT id FROM sources WHERE coalesce(hide_as, tool) = ANY($4::text[])))), '[]') unseen`,
+                  AND c.source_id NOT IN (${HIDDEN('$4', owner)}))), '[]') unseen`,
       // $4: what this caller may see (a word only Claude-only data holds is still "seen" for Claude)
-      [terms.map((t) => t.key), latin, [...PRIVATE_TOOLS], o.showPrivate ? [] : [...PRIVATE_TOOLS], cachedPriv],
+      [terms.map((t) => t.key), latin, [...PRIVATE_TOOLS], !owner && o.showPrivate ? [] : [...PRIVATE_TOOLS], cachedPriv],
     ),
     scopeInput ? resolveProjectInput(db, scopeInput) : undefined,
   ]);
@@ -486,14 +528,14 @@ export async function search(db: pg.Pool, query: string, o: SearchOpts = {}): Pr
     ? [...new Set([...(scope?.family ?? []), ...projectTree(rankProject)])]
     : [];
   const curFactFamily = [...new Set([...curProjFamily, ...(scope?.sharedPeers ?? [])])];
-  const ruleQuery = o.tier !== 0 && RULE_QUERY.test(query);
+  const ruleQuery = o.tier !== 0 && isRuleQuery(query);
   const allWq = ruleQuery && scored.length ? scored.map((t) => t.lit).join(' | ') : null;
   const before = o.before ?? null;
-  const hide = o.showPrivate ? [] : [...PRIVATE_TOOLS];
+  const hide = !owner && o.showPrivate ? [] : [...PRIVATE_TOOLS];
   const own = [o.own?.since ?? null, o.own?.project ?? null, o.own?.tool ?? null];
-  const nearest = vec?.then(async (v) => v ? (await db.query(SQL_VECTOR,
+  const nearest = vec?.then(async (v) => v ? (await db.query(SQL_VECTOR(owner),
     [v, since, project, before, until, hide, ...own, kind, asOf, factProjPaths, projPaths])).rows : []);
-  const [legs, vectors, pj] = await Promise.all([db.query(SQL_KEYWORD, [wq, bigramQuery(kq), project, since, before,
+  const [legs, vectors, pj] = await Promise.all([db.query(SQL_KEYWORD(owner), [wq, bigramQuery(kq), project, since, before,
     scored.map((t) => t.lit), scored.map((t) => t.idf), hide, until, ...own, kind, asOf, projPaths, factProjPaths, ruleQuery, allWq]),
     nearest ?? [], projectPun(db, cat, query, scored, hide, before)]);
   const v = await vec;
@@ -503,7 +545,7 @@ export async function search(db: pg.Pool, query: string, o: SearchOpts = {}): Pr
   const w = wExtra.length
     ? [...wRaw, ...wExtra].sort((a, b) => Number(b.s) - Number(a.s)).map((r, i) => ({ ...r, r: i + 1 }))
     : wRaw;
-  const rawQToks = project ? [] : query.toLowerCase().split(/[^a-z0-9_\u0E00-\u0E7F-]+/).filter(Boolean);
+  const rawQToks = project || infer ? [] : query.toLowerCase().split(/[^a-z0-9_\u0E00-\u0E7F-]+/).filter(Boolean);
   const pairQToks: string[] = [];
   for (let i = 0; i + 1 < rawQToks.length; i++) {
     if (/^[a-z0-9]+$/.test(rawQToks[i]) && /^[a-z0-9]+$/.test(rawQToks[i + 1]) && rawQToks[i].length >= 2 && rawQToks[i + 1].length >= 2) {
@@ -511,14 +553,16 @@ export async function search(db: pg.Pool, query: string, o: SearchOpts = {}): Pr
       if (joined.length >= 6) pairQToks.push(joined);
     }
   }
-  const qProjTokens = [...new Set([...rawQToks.filter((t) => t.length >= 3 && (!o.currentProject ? !GENERIC_PROJ_TOKS.has(t) : true)), ...pairQToks])];
-  const rows = (await db.query(SQL, [
+  const catalogue = infer ? (await cat ?? []) : [];
+  const named = inferredProject(query, catalogue);
+  const qProjTokens = named ? [named] : [...new Set([...rawQToks.filter(t => t.length >= 3 && (o.currentProject || !GENERIC_PROJ_TOKS.has(t))), ...pairQToks])];
+  const rows = (await db.query(SQL(owner), [
     w.map((r) => r.id), w.map((r) => r.r), project, vectors.map((r) => r.id), rankProject ?? '', Math.max(limit, 8) * 3,
     before, b.map((r) => r.id), b.map((r) => r.r), vectors.map((r) => r.d),
     RANK.beta, RANK.superseded, RANK.pending, o.tier ?? RANK.tier, hide, tw.from ?? null, tw.to ?? null, tw.from ? T_WIN : 0, tw.recent ? T_REC : 0, RANK.daily,
     vectors.map((r) => r.r), o.own?.since ?? null, RANK.inProject, RANK.otherProject, qProjTokens, asOf,
     curProjFamily, rankProject && !catchAll(rankProject) ? rankProject : null, nameQuery(rankProject), RANK.stale, curFactFamily,
-    ruleQuery, RANK.ruleBoost, RANK.namedProject,
+    ruleQuery, RANK.ruleBoost, named ? RANK.namedProject * RANK.consensus : RANK.namedProject,
   ])).rows;
   // Familiarity, apart from rank (RRF is rank-only: an off-topic query scores like a real match): how close the nearest
   // chunks are, and the share of the query's IDF the best keyword chunk carries. Ranking never reads it.
@@ -558,8 +602,36 @@ export async function search(db: pg.Pool, query: string, o: SearchOpts = {}): Pr
   // ลุงจืด 2026-10-18: a chat whose decision a later fact replaced ranks like an OLD fact (×superseded); stable sort keeps the SQL ties
   for (const r of rows) if (r.changed_to && !r.fid) r.score = Number(r.score) * RANK.superseded;
   if (o.tier !== 0 && OPS_QUERY.test(query)) for (const r of rows) r.score = Number(r.score) * opsFactor(r);
-  if (ruleQuery) for (const r of rows) r.score = Number(r.score) * ruleClaimFactor(r, query);
+  if (ruleQuery) {
+    const budget = BUDGET_CAP_CUE.test(query) || hasBudgetWord(query), prohibit = PROHIBIT_CUE.test(query);
+    for (const r of rows) r.score = Number(r.score) * ruleClaimFactor(r, budget, prohibit);
+  }
+  let reranked = false;
+  if (rerank) {
+    const vectorRank = new Map<string, number>(vectors.map(r => [r.id, Number(r.r)]));
+    // A generic shared word alone must not push a newer but unrelated decision over an exact match.
+    const threshold = 0.75 * Math.max(0, ...w.map(r => Number(r.s)));
+    const strong = new Set(w.filter(r => Number(r.s) >= threshold).map(r => r.id));
+    for (const r of rows) {
+      if (!currentCandidate(r)) continue;
+      const rank = vectorRank.get(r.id);
+      if (rank) r.score = Number(r.score) * (1 + RANK.semanticLead / Math.sqrt(rank));
+      if (r.replacement && r.status === 'active' && (strong.has(r.id) || (rank && rank <= 10)) && !isOtherProject(r, rankProject, query)) {
+        r.score = Number(r.score) * RANK.replacement;
+      }
+    }
+    // The cross-encoder reads query and text together; σ keeps a lift for every row it finds relevant and none for the rest,
+    // on top of the priors above (project, tier, status). Off, slow or down → the order above, unchanged.
+    if (rerankReady()) {
+      rows.sort((a, b) => Number(b.score) - Number(a.score));
+      const top = rows.slice(0, RERANK_TOP);
+      const cross = await crossScores(query, top.map((r) => snippet(String(r.text ?? ''), query, RERANK_CHARS)));
+      if (cross) top.forEach((r, i) => { r.score = Number(r.score) * (1 + RANK.cross / (1 + Math.exp(-cross[i]))); });
+      reranked = !!cross;
+    }
+  }
   rows.sort((a, b) => Number(b.score) - Number(a.score));
+  if (infer && !named && !catalogue.some(p => queryNamesProject(query, p.name))) breakProjectTie(rows, w);
   const ci = rows.slice(0, 24).findIndex((r) => r.fid && r.kind !== 'card' && (r.status ?? 'active') === 'active' && !r.db_stale
     && !isOtherProject(r, rankProject, query));
   if (ci >= RANK.slot && Number(rows[ci].score) >= RANK.slotRatio * Number(rows[0].score)) rows.splice(RANK.slot - 1, 0, ...rows.splice(ci, 1));
@@ -581,14 +653,13 @@ export async function search(db: pg.Pool, query: string, o: SearchOpts = {}): Pr
     perSession.set(r.session_id, n + 1);
     hits.push({ ...r, score: Number(r.score) });
   }
-  if (o.tier !== 0) await layers(db, hits, query, rankProject, hide,
-    PAST.test(query) || !!(asOf || o.since || o.until || tw.from), asOf);
+  if (o.tier !== 0) await layers(db, hits, query, rankProject, hide, historical, asOf);
   const explain: Explain | undefined = o.explain ? { corpus: n, unseen: st.unseen, fused: rows.length,
     rows: rows.map((r) => ({ id: r.id, score: Number(r.score), why: why!.get(r.id) ?? 'hit' })),
     time: tw.from || tw.recent ? { from: tw.from?.toISOString() ?? null, to: tw.to?.toISOString() ?? null, recent: tw.recent } : null,
     terms: scored.map((t) => ({ key: t.key, df: t.df, used: cand.includes(t) })),
     kw: w.map((r) => [r.id, Number(r.r)]), bi: b.map((r) => [r.id, Number(r.r)]) } : undefined;
-  return { hits, semantic: v !== null, fallbackReason, qvec: v, signal, explain, projectFilter: resolvedProj };
+  return { hits, semantic: v !== null, fallbackReason, qvec: v, signal, explain, projectFilter: resolvedProj, reranked };
 }
 
 /** tsquery of the current project's folder name (≥ 4 chars, not a catch-all cwd), or null. */
@@ -611,12 +682,14 @@ SELECT fa.fid, fa.valid_at, ${HIS('fa', '$3')} his,
   coalesce((SELECT json_agg(json_build_object('b', fb.fid, 't', fb.valid_at, 'on', st.v->'on'->>(w.i::int - 1), 'his', ${HIS('fb', '$3')}))
     FROM state st CROSS JOIN LATERAL jsonb_array_elements_text(st.v->'with') WITH ORDINALITY w(o, i)
     JOIN facts fb ON fb.fid = w.o JOIN sources sb ON sb.id = fb.source_id
-    WHERE st.k = 'conflict:' || fa.fid AND ${activeAt('fb', 'sb', '$3')} AND coalesce(sb.hide_as, sb.tool) <> ALL($2::text[])), '[]') newer
+    WHERE st.k = 'conflict:' || fa.fid AND ${activeAt('fb', 'sb', '$3')} AND coalesce(sb.hide_as, sb.tool) <> ALL($2::text[])
+      AND NOT EXISTS (SELECT 1 FROM sources parent WHERE parent.session_id = ANY(fb.session_ids)
+        AND coalesce(parent.hide_as, parent.tool) = ANY($2::text[]))), '[]') newer
 FROM facts fa WHERE fa.fid = ANY($1::text[])`;
 
 /** ลุงจืด 2026-10-18 "ต้องสื่อสารกับ AI ที่เรียก MCP ว่าตัวไหนใช้ ไม่ใช้ หรือเป็น memo": each hit's Layer, and the hits already
  *  chosen listed ✓ → บันทึก → ✗ (stable within each) unless `keep` (a question about the past). ✗ also: a chat whose decision a
- *  later fact replaced; the older side of a CONFLICT whose other side is his words and > 7 days newer (AI-only newer: a note,
+ *  later fact replaced; the older side of a CONFLICT whose other side is his words and > 7 days newer (unresolved conflicts: บันทึก,
  *  no ✗); an older hit naming what a current fact of his says เลิกใช้ (AI-only fact: a note). One query, only when ✓ facts. */
 export async function layers(db: pg.Pool, hits: Hit[], query: string, currentProject: string | undefined, hide: string[], keep: boolean, asOf: string | null = null) {
   for (const h of hits) {
@@ -629,11 +702,16 @@ export async function layers(db: pg.Pool, hits: Hit[], query: string, currentPro
   const cur = hits.filter((h) => h.layer === 'use');
   const info = new Map(cur.length ? (await db.query(SQL_VERDICT, [cur.map((h) => h.fid), hide, asOf])).rows.map((r) => [r.fid as string, r]) : []);
   const when = (h: Hit) => new Date(info.get(h.fid!)?.valid_at ?? h.ts ?? 0).getTime();
-  for (const h of cur) for (const n of info.get(h.fid!)?.newer ?? []) {
+  for (const h of cur) {
+    const peers = info.get(h.fid!)?.newer;
+    if (!peers?.length) continue;
+    // A conflict is evidence only. A newer user decision can still retire the older side.
+    h.layer = 'memo';
+    const n = peers.find((p: { his: boolean; t: string }) => p.his && new Date(p.t).getTime() - when(h) > GAP_DAYS * 864e5) ?? peers[0];
     const exact = (new Date(n.t).getTime() - when(h)) / 864e5, gap = Math.round(exact); // compare exact: 7 d 33 min is over 7 days
-    if (exact <= GAP_DAYS || h.why) continue;
+    if (exact <= GAP_DAYS) { h.why = `ขัดกับ [${n.b}] เรื่อง ${n.on} ตรวจสอบก่อนใช้`; continue; }
     if (n.his) { h.layer = 'old'; h.why = `น่าจะเลิกใช้: [${n.b}] ${day(new Date(n.t))} ใหม่กว่า ${gap} วัน (คำลุงจืด) ขัดกันเรื่อง ${n.on}`; }
-    else h.why = `ขัดกับ [${n.b}] ${day(new Date(n.t))} ที่ใหม่กว่า ${gap} วัน แต่เป็น AI-only: ยังใช้ได้ ถามลุงจืดก่อนเลือก`;
+    else h.why = `ขัดกับ [${n.b}] ${day(new Date(n.t))} ที่ใหม่กว่า ${gap} วัน แต่เป็น AI-only: ถามลุงจืดก่อนเลือก`;
   }
   const own = projectName(currentProject ?? '').toLowerCase();
   for (const f of cur) {
@@ -674,7 +752,14 @@ export const LABEL: Record<Layer, string> = { use: '✓ใช้ได้', memo
 /** The layer from the hit alone: ✗ replaced (superseded fact, chat whose decision later changed), ✓ a current fact or
  *  rule of this project or global (not a session card / insight / one under review), บันทึก the rest. */
 export const layerOf = (h: Hit, currentProject?: string, query?: string): Layer => h.status === 'superseded' || (h.changed_to && !h.fid) ? 'old'
-  : h.fid && h.kind !== 'card' && h.kind !== 'insight' && (h.status ?? 'active') === 'active' && !isOtherProject(h, currentProject, query) ? 'use' : 'memo';
+  : h.fid && h.kind !== 'card' && h.kind !== 'insight' && (h.status ?? 'active') === 'active'
+    && (h.fact_scope === 'global' || (currentProject && h.fact_project)) && !isOtherProject(h, currentProject, query) ? 'use' : 'memo';
+
+// MCP attaches flags after ranking. Never print an actionable label beside a late conflict.
+export function displayLayer(h: Hit): Layer {
+  const layer = h.layer ?? layerOf(h);
+  return layer === 'use' && h.flags?.some(f => f.startsWith('⚠CONFLICT')) ? 'memo' : layer;
+}
 
 const NAME = /[a-z0-9][\w.:/-]*[a-z0-9]/gi;
 // only a name that points at one thing: a domain / host / file / package.module (a dot, a letter), an IPv4, :port allowed.
@@ -843,14 +928,14 @@ export const privateLabel = (h: Pick<Hit, 'tool' | 'project' | 'session_id'>) =>
 /** `[id] 2026-09-12 19d proj-a | ✓ใช้ได้ decision | src claude:1a2b3c4d#42 | used 7x, last 2d` — old vs new, where it came from
  *  (origins(); omitted when not given) and how often it was recalled. */
 export function hitLine(h: Hit, now = Date.now(), o?: Origin, compact = false): string {
-  const proj = projectName(hitProject(h)) || 'global';
+  const proj = hitProjectLabel(h);
   let what = h.kind ? (h.kind === 'card' ? 'session card' : h.kind) : PRIVATE_TOOLS.has(h.tool) ? privateLabel(h) : h.project?.startsWith('obsidian/') ? (h.src_kind === 'daily' ? 'daily note' : 'note')
     : h.tool === 'github' ? `github ${/#\d+$/.test(h.session_id) ? 'issue/PR' : h.session_id.endsWith(':commits') ? 'commits' : 'repo'}`
     : h.src_kind === 'subagent' || h.src_kind === 'headless' ? `${h.src_kind} chat` : 'chat';
   if (h.status === 'superseded') what += ` OLD -> [${h.superseded_by ?? '?'}]`;
   else if (h.status === 'pending') what += ` PENDING-REVIEW vs [${h.review_target ?? '?'}]`;
   if (h.changed_to) what += ` (superseded by [${h.changed_to.join('] [')}]: decision here later changed)`;
-  const parts = [`[${h.fid && h.kind !== 'card' ? h.fid : h.id}] ${day(h.ts)}${compact ? '' : ' ' + age(h.ts, now)} ${proj}`, `${LABEL[h.layer ?? layerOf(h)]} ${what}`];
+  const parts = [`[${h.fid && h.kind !== 'card' ? h.fid : h.id}] ${day(h.ts)}${compact ? '' : ' ' + age(h.ts, now)} ${proj}`, `${LABEL[displayLayer(h)]} ${what}`];
   if (h.why) parts.push(h.why);
   if (o) parts.push(originText(o));
   if (!compact && h.uses > 0) parts.push(`used ${h.uses}x, last ${age(h.last, now)}`);

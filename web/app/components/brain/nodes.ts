@@ -47,7 +47,9 @@ attribute vec3 aParent; // birth extrudes from here
 attribute vec2 aExtra;  // fireAmp, rimLevel (< 0 = superseded)
 attribute vec4 aApp;    // "สีตาม AI" lens colour (x < 0 = no app), spotlight flag
 attribute vec4 aSem;    // semantic lens position, w = has one (0: shrinks away while the lens is on)
-uniform vec3 uBase;
+uniform vec3 uBase, uWaveOrigin;
+uniform float uWaveRadius;
+uniform vec4 uWaveAt, uWaveGain;
 uniform float uTime, uHover, uSel, uLow, uLight, uReduced, uLens, uSpot, uMorph;
 varying vec3 vView;
 flat varying vec3 vBase;
@@ -59,6 +61,17 @@ void main() {
   float alive = 1.0 - clamp((uTime - aTime.y) / 0.25, 0.0, 1.0);
   float since = uTime - aTime.z;
   float act = since < 0.0 ? 0.0 : (uReduced > 0.5 ? step(since, 1.5) * 0.5 : exp(-since * ${FIRE_DECAY.toFixed(1)})) * aExtra.x;
+  // Spatial waves across the cloud, independent of the identity of any hit.
+  vec4 elapsed = uTime - uWaveAt;
+  vec4 wave = vec4(0.0);
+  if (uReduced < 0.5 && any(lessThan(elapsed, vec4(2.2)))) {
+    vec3 p = (center - uWaveOrigin) / max(uWaveRadius, 1.0);
+    float d = length(p);
+    vec4 phase = vec4(d, 1.0 - d, abs(p.x), 0.5 + 0.5 * p.y);
+    vec4 delta = abs(elapsed - (0.18 + 1.55 * phase));
+    wave = uWaveGain * (1.0 - smoothstep(vec4(0.02), vec4(0.27), delta));
+    act = max(act, min(1.0, dot(wave, vec4(1.0))));
+  }
   float id = float(gl_InstanceID);
   float sel = abs(id - uSel) < 0.5 ? 1.0 : 0.0;
   float hi = (sel > 0.5 || abs(id - uHover) < 0.5) ? 1.4 : 1.0;
@@ -73,6 +86,10 @@ void main() {
   vSel = sel;
   // lens: the app's hue; no app (hubs, memories) greys out at its family's luminance, so it recedes behind the hues
   vBase = uLens > 0.5 ? (aApp.x < 0.0 ? vec3(dot(uBase, vec3(0.2126, 0.7152, 0.0722))) : aApp.xyz) : uBase;
+  vec3 tint = wave.x * vec3(0.08,0.72,1.0) + wave.y * vec3(0.58,0.32,1.0)
+            + wave.z * vec3(1.0,0.57,0.1) + wave.w * vec3(0.05,1.0,0.52);
+  float energy = dot(wave, vec4(1.0));
+  vBase = mix(vBase, tint / max(energy, 0.001) * (1.0 - 0.65 * uLight), min(1.0, energy * 1.5));
   vDim = uSpot * (1.0 - aApp.w);
 }`;
 

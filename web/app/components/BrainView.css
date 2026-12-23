@@ -606,3 +606,11 @@
     outline: 2px solid Highlight;
   }
 }
+
+.bv[data-owner] :is(.al__label, .bv__q) {
+  display: block;
+  white-space: pre-wrap;
+  overflow: visible;
+  user-select: text;
+}
+.al__label .read-memory { display: flex; margin-block: 8px; }

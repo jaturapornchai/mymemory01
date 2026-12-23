@@ -17,6 +17,12 @@ if (JOB_MINUTES > 0) setTimeout(() => { console.error(`${cmd}: no end after ${JO
 // row (a hung job holding the lock must still go stale); a sync with a failed source records jobErr.
 let skipped = false, jobErr: Error | undefined;
 const JOB = cmd === 'dream' ? (args.includes('--consolidate') ? 'consolidate' : 'dream') : ['sync', 'lint', 'daily', 'embed'].includes(cmd) ? cmd : '';
+const USAGE = 'usage: node src/cli.ts <init|migrate|sync [--google-full]|import [--force] [file]|ingest <live.jsonl>|embed|search [--since d] [--until d] <query>|stats [--latency|--injected [n]]|daily [YYYY-MM-DD] [--out dir]|vault <init|log|diff|undo>|google <login|status [--dry]|revoke>|retokenize|index-vault [vault]|forget --session <id>|--project <path>|dream [--consolidate]|lint [--dry]|sem [--dry] [--limit n]|brain [--public] [--out file]|brain-serve [--port n] [--share [--hours n] [--no-tunnel] | --open]|publish [--build] [--force]|mute [-]<fid>...|conflict <fid> <fid>:<name>...|identity <project> <fid>|alias <project> <old> <new> <since> [fid] [regex]|annotate <id> <text>>';
+// `dream --help` used to start a real dream: a help flag never runs the command (free-text commands: only as the first word)
+if (['--help', '-h', 'help'].includes(cmd) || (JOB ? args : args.slice(0, 1)).some((a) => a === '--help' || a === '-h')) {
+  console.log(USAGE);
+  process.exit(0);
+}
 async function health(db: { query: (q: string, p: unknown[]) => Promise<unknown> }, job: string, e?: unknown) {
   if (!job) return;
   const { redact, redactPersonal } = await import('./redact.ts');
@@ -75,6 +81,11 @@ if (cmd === 'vault') {
 }
 
 if (cmd === 'google') {
+  await import('./db.ts'); // load the same local policy as hourly sync before accessing credentials
+  if (process.env.MEMHUB_PRIVATE_SOURCES === '0') {
+    console.log('ปิด Google Sync และการนำเข้าข้อมูล Google แล้ว');
+    process.exit(args[0] === 'status' ? 0 : 1);
+  }
   // google login | status [--dry] | revoke: read-only Gmail/Docs/Sheets for Claude only (docs/google.md); no DB.
   // The archive itself is filled by the hourly `sync` (full pass: sync --google-full).
   const g = await import('./tools/google.ts');
@@ -137,7 +148,7 @@ if (cmd === 'code') {
 }
 
 if (cmd === 'sem') {
-  // sem [--dry] [--limit n]: nightly, last: the local Gemma judges new top-cosine pairs → edges kind sem (src/sem.ts).
+  // sem [--dry] [--limit n]: manual only: the local Gemma judges new top-cosine pairs → edges kind sem (src/sem.ts).
   // --dry = counts on the read-only role, no Gemma call; llama-server down or not serving Gemma → skipped, exit 0
   const { connect } = await import('./db.ts');
   const dry = args.includes('--dry'), lim = args.includes('--limit') ? args[args.indexOf('--limit') + 1] : undefined;
@@ -182,9 +193,11 @@ try {
           console.log('archive', JSON.stringify(a));
           // generic text: every app sees the line, so it names no tool or account
           if (imp.syncFailed(a.tools)) jobErr = new Error('บาง source นำเข้าไม่สำเร็จ ดู logs/hourly.log');
-          const t = await import('./tools/google-timeline.ts');
-          const stale = t.staleWarning(t.dataAgeDays(join(imp.ARCHIVE_ROOT, t.tool))); // hourly.log: the phone export is getting old
-          if (stale) console.log(stale);
+          if ('google-timeline' in a.tools) {
+            const t = await import('./tools/google-timeline.ts');
+            const stale = t.staleWarning(t.dataAgeDays(join(imp.ARCHIVE_ROOT, t.tool)));
+            if (stale) console.log(stale);
+          }
         }
         const file = args.find((a) => !a.startsWith('--'));
         const force = args.includes('--force');
@@ -203,7 +216,7 @@ try {
           // a failed rebuild (the nightly holds its lock past the timeout) must not skip this hour's embeddings
           console.log('synapses', await (await import('./synapse.ts')).rebuildSynapses(db, { structural: true }).then(JSON.stringify, (e) => `failed: ${e.message}`));
         }
-        // Ollama down = search silently keyword-only: recorded as health:embed (SessionStart warns), the sync itself goes on
+        // Embedding service down = search silently keyword-only: recorded as health:embed (SessionStart warns), the sync itself goes on
         const { backfill } = await import('./embed.ts');
         let emb: unknown;
         try { emb = await backfill(db); await health(db, 'embed'); }
@@ -227,7 +240,7 @@ try {
       for (const f of files) imp.syncOne(f);
       const arch = files.map(imp.archivePath), hideAs = await imp.sessionHideAs(db, arch); // before any commit: see sessionHideAs
       for (const f of arch) await imp.indexFile(db, f, false, hideAs);
-      await (await import('./embed.ts')).backfill(db, 8, () => {}).catch(() => 0); // Ollama down → vectors filled by next import
+      await (await import('./embed.ts')).backfill(db, 8, () => {}).catch(() => 0); // Embedding service down → vectors filled by next import
     } catch (e) {
       appendFileSync(join(ROOT, 'ingest.log'), `${new Date().toISOString()} ${live}: ${(e as Error).message}\n`);
     }
@@ -381,7 +394,7 @@ try {
       const { indexVault, resolveLinks } = await import('./obsidian.ts');
       await indexVault(db, MEMORY_VAULT);
       await resolveLinks(db);
-      await (await import('./embed.ts')).backfill(db, 8, () => {}).catch(() => 0); // Ollama down → the next sync embeds it
+      await (await import('./embed.ts')).backfill(db, 8, () => {}).catch(() => 0); // Embedding service down → the next sync embeds it
     }
   } else if (cmd === 'brain') {
     // brain [--public] [--out file.json] [--rebake] → graph for the web viewer (public = anonymized, safe to publish)
@@ -398,14 +411,30 @@ try {
   } else if (cmd === 'brain-serve') {
     // Local viewer with real labels: web/out + /graph.json + /feed.json on 127.0.0.1 only (never exposed).
     const { createServer } = await import('node:http');
-    const { buildBrain, feedOf, forShare } = await import('./brain.ts');
+    const { buildBrain, feedOf, forShare, APPS } = await import('./brain.ts');
     const { extname, normalize } = await import('node:path');
     const out = join(ROOT, 'web', 'out');
     // --share [--hours n] [--no-tunnel] (ลุงจืด 2026-10-07: friends ask and see full content): this view through a Cloudflare
     // quick tunnel behind a random link token (a cookie after the first visit) for n hours. ลุงจืด's own AI calls stay out
-    // (/live.json is empty), Claude-only sources stay out (as in local), one search at a time, 30 a minute.
+    // (only anonymous activity counts on /live.json for --open), Claude-only sources stay out (as in local), one search at a time, 30 a minute.
     // --open (ลุงจืด 2026-10-08, https://memory.bcaicloud.com behind Caddy): share for anyone, no link token, no time limit, no tunnel
     const open = args.includes('--open');
+    // Open mode uses only the public projection. Never persist a new identifier key for this service.
+    if (open && !process.env.MEMHUB_PUBLIC_SALT) process.env.MEMHUB_PUBLIC_SALT = randomBytes(24).toString('base64url');
+    const { brainAuth, readText } = await import('./brain-auth.ts');
+    const auth = brainAuth();
+    const buildView = async (owner: boolean) => {
+      const graph = await buildBrain(db, open && !owner ? 'public' : 'local', undefined, owner);
+      if (open && !owner) {
+        // Check the public projection before caching. Never serialize raw node names, app names or log projects.
+        const alias = /^[A-Za-z0-9_-]{10}$/;
+        if (graph.mode !== 'public' || graph.nodes.some(n => !alias.test(n.id) || (n.p && !alias.test(n.p))
+            || (n.label !== undefined && !/^[PV]\d+$/.test(n.label)) || (n.a && (!APPS.includes(n.a) || n.a === 'google')))
+          || graph.log.some(entry => entry.p !== undefined)
+          || Object.keys(graph.apps).some(app => !APPS.some(a => a === app))) throw new Error('unsafe graph');
+      }
+      return graph;
+    };
     const share = open || args.includes('--share');
     const hours = Math.min(24, Number(args[args.indexOf('--hours') + 1]) || 3);
     const token = share ? randomBytes(18).toString('base64url') : '';
@@ -419,28 +448,34 @@ try {
     // share: every string a friend gets is scrubbed again on the way out (import redacts secrets, but bank/ID/card/OTP only for
     // Google sources, and older rows by older rules). ponytail: ~200 ms per graph.json; cache the scrubbed graph if friends pile up
     const { redact, redactPersonal } = await import('./redact.ts');
+    const scrubSecrets = (_k: string, v: unknown) => typeof v === 'string' ? redact(v).text : v;
     const clean = share ? (_k: string, v: unknown) => (typeof v === 'string' ? redact(redactPersonal(v).text).text : v) : undefined;
     // ลุงจืด 2026-10-07: a question after passwords / keys / codes gets no search (the scrub is the real guard; this is the polite no)
     const SECRET_ASK = /รหัส|พาสเวิร์ด|ความลับ|ซีเคร็ต|โทเค็น|โทเคน|คีย์|ล็อ[กค]อิน|บัตร|บัญชีธนาคาร|เลขบัญชี|พร้อมเพย์|\.env|sk-|aiza|ghp_|:\/\/\S*@|\b(?:pass(?:word|wd|code|phrase)?s?|pwd|pin|otp|cvv|secrets?|tokens?|api[ _-]?keys?|keys?|credentials?|creds?|env|bearer|ssh|logins?|uri|dsn|connection[ _-]?strings?)\b/i;
     // single-flight: requests on a stale cache share one rebuild (it also writes the layout state); a failed one is retried
-    let cache: { at: number; b: ReturnType<typeof buildBrain> } | null = null;
-    const sent = new WeakMap<object, Record<string, string>>(); // the scrubbed JSON, once per build (~200 ms), not per visitor
-    let refreshing = false; // share: a build takes 8-20 s on the server, so visitors keep the old graph while one rebuilds
-    const brain = () => {
-      if (cache && Date.now() - cache.at < (share ? 60_000 : 5000)) return cache.b;
-      if (cache && share) {
-        if (!refreshing) {
-          refreshing = true;
-          buildBrain(db, 'local').then((b) => { cache = { at: Date.now(), b: Promise.resolve(b) }; }, () => {}).finally(() => { refreshing = false; });
+    const sent = new WeakMap<object, Record<string, string>>();
+    // Keep public and authenticated graphs in separate caches, even during a background refresh.
+    const graphCache = (owner: boolean) => {
+      let cache: { at: number; b: ReturnType<typeof buildBrain> } | null = null;
+      let refreshing = false; // share: a build takes 8-20 s on the server, so visitors keep the old graph while one rebuilds
+      return () => {
+        if (cache && Date.now() - cache.at < (share ? 60_000 : 5000)) return cache.b;
+        if (cache && share) {
+          if (!refreshing) {
+            refreshing = true;
+            buildView(owner).then((b) => { cache = { at: Date.now(), b: Promise.resolve(b) }; }, () => {}).finally(() => { refreshing = false; });
+          }
+          return cache.b;
         }
-        return cache.b;
-      }
-      return (cache = { at: Date.now(), b: buildBrain(db, 'local').catch((e) => { cache = null; throw e; }) }).b;
+        return (cache = { at: Date.now(), b: buildView(owner).catch((e) => { cache = null; throw e; }) }).b;
+      };
     };
-    // brain view: /live.json = each MCP call since ?after (ms), /search?q= = one traced search; both local only
-    const { liveCalls, tracer } = await import('./brain-live.ts');
+    const visitorGraph = graphCache(false), ownerGraph = graphCache(true);
+    // Individual MCP calls are limited to the local viewer and the authenticated owner.
+    const { liveCalls, tracer, activityStream, ownerTurns } = await import('./brain-live.ts');
+    const activity = activityStream(db);
     const trace = tracer(connect('ro'));
-    const nodeOf = async () => { const m = new Map<string, string>(); for (const n of (await brain()).nodes) { const s = /^source:(\d+)/.exec(n.id)?.[1]; if (s) m.set(s, n.id); } return (sid: string) => m.get(sid) ?? null; };
+    const nodeOf = async (brain: typeof visitorGraph) => { const m = new Map<string, string>(); for (const n of (await brain()).nodes) { const s = /^source:(\d+)/.exec(n.id)?.[1]; if (s) m.set(s, n.id); } return (sid: string) => m.get(sid) ?? null; };
     const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain' };
     createServer(async (req, res) => {
       try {
@@ -449,6 +484,46 @@ try {
         if (!hm || !allowedHosts.has(hm[1])) { res.writeHead(403); return res.end(); }
         const url = URL.parse(req.url ?? '/', 'http://x');
         if (!url) { res.writeHead(400); return res.end(); }
+        if (open && url.pathname.startsWith('/auth/')) return await auth.route(req, res, url.pathname);
+        const owner = open && url.pathname.startsWith('/owner/');
+        const brain = owner ? ownerGraph : visitorGraph;
+        const authorized = () => auth.expires(req) > Date.now();
+        if (owner) {
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          if (!authorized()) return res.writeHead(401).end();
+          url.pathname = url.pathname.slice('/owner'.length);
+          if (url.pathname === '/usage') {
+            if (req.method !== 'GET') return res.writeHead(405).end();
+            const { usage } = await import('./usage.ts');
+            const { usageHealth } = await import('./usage-health.ts');
+            const [report, alerts] = await Promise.all([usage(db), usageHealth()]);
+            if (!authorized()) return res.writeHead(401).end();
+            res.setHeader('X-Session-Until', String(auth.expires(req)));
+            report.alerts.push(...alerts);
+            return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(report));
+          }
+          if (url.pathname === '/turns') {
+            const body = await readText(req, 8192);
+            let input: unknown;
+            try { input = JSON.parse(body); } catch { return res.writeHead(400).end(); }
+            const page = await ownerTurns(db, input);
+            if (!authorized()) return res.writeHead(401).end();
+            if (!page) return res.writeHead(404).end();
+            res.setHeader('X-Session-Until', String(auth.expires(req)));
+            return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(page, (k, v) => k === 'text' ? scrubSecrets(k, v) : v));
+          }
+          if (!['/graph.json', '/feed.json', '/live.json', '/search'].includes(url.pathname)) return res.writeHead(404).end();
+          if (req.method !== (url.pathname === '/search' ? 'POST' : 'GET')) return res.writeHead(405).end();
+          res.setHeader('X-Session-Until', String(auth.expires(req)));
+        }
+        if (open && url.pathname === '/' && url.searchParams.get('owner') === '1') {
+          if (!authorized()) return res.writeHead(303, { Location: '/', 'Cache-Control': 'no-store' }).end();
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.setHeader('X-Frame-Options', 'DENY');
+          res.setHeader('Referrer-Policy', 'same-origin');
+        }
         if (share && !open) {
           if (isToken(url.searchParams.get('k'))) { // Lax: the link is opened from a chat app (a cross-site navigation)
             res.writeHead(302, { location: '/', 'set-cookie': `mh=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${hours * 3600}` });
@@ -462,29 +537,44 @@ try {
         if (url.pathname === '/graph.json' || url.pathname === '/feed.json') {
           const raw = await brain();
           let s = sent.get(raw);
-          if (!s) { const b = share ? forShare(raw) : raw; s = { '/graph.json': JSON.stringify(b, clean), '/feed.json': JSON.stringify(feedOf(b, b.at - 7200), clean) }; sent.set(raw, s); }
+          if (owner && !authorized()) return res.writeHead(401).end();
+          if (!s) {
+            const b = share && !owner ? forShare(raw) : raw;
+            const view = open && auth.enabled ? { ...b, viewer: owner ? 'owner' : 'visitor' } : b;
+            const scrub = owner ? scrubSecrets : clean;
+            s = { '/graph.json': JSON.stringify(view, scrub), '/feed.json': JSON.stringify(feedOf(view, b.at - 7200), scrub) };
+            sent.set(raw, s);
+          }
           res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
           return res.end(s[url.pathname]);
         }
         if (url.pathname === '/live.json' || url.pathname === '/search') {
-          const q = (url.searchParams.get('q') ?? '').trim().slice(0, 300);
+          if (open && !owner && url.pathname === '/search') { res.writeHead(403); return res.end('private'); }
+          const q = owner && url.pathname === '/search' ? await readText(req, 1200) : (url.searchParams.get('q') ?? '').trim().slice(0, 300);
+          if (q.length > 300) return res.writeHead(400).end();
           if (url.pathname === '/search' && !q) { res.writeHead(400); return res.end('q?'); }
           if (share && url.pathname === '/search') {
             const now = Date.now();
             while (asked.length && now - asked[0] > 60_000) asked.shift();
             if (busy || asked.length >= 30) { res.writeHead(429); return res.end('busy'); }
             asked.push(now);
-            if (SECRET_ASK.test(q)) { console.log(`${new Date().toLocaleTimeString('th-TH')} ไม่ตอบ (ถามหารหัส): ${JSON.stringify(q)}`); res.writeHead(422); return res.end('secret'); }
+            if (SECRET_ASK.test(q)) { res.writeHead(422); return res.end('secret'); }
             busy = true;
-            console.log(`${new Date().toLocaleTimeString('th-TH')} ถาม: ${JSON.stringify(q)}`); // quoted: no terminal escape from a friend
           }
-          const body = url.pathname === '/search' ? await (async () => trace(q, await nodeOf()))().finally(() => { busy = false; })
-            : { now: Date.now(), calls: share ? [] : await liveCalls(db, new Date(Number(url.searchParams.get('after')) || Date.now() - 120_000), await nodeOf()) };
+          if (open && !owner && url.pathname === '/live.json') {
+            const counts = await activity.recent().catch(() => []);
+            res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+            return res.end(JSON.stringify({ now: Date.now(), calls: [], activity: counts }));
+          }
+          const body = url.pathname === '/search' ? await (async () => trace(q, await nodeOf(brain), owner))().finally(() => { busy = false; })
+            : { now: Date.now(), calls: share && !owner ? [] : await liveCalls(db, new Date(Number(url.searchParams.get('after')) || Date.now() - 120_000), await nodeOf(brain)),
+                sync: owner ? (await activity.recent()).filter(a => a.kind === 'sync') : undefined };
+          if (owner && !authorized()) return res.writeHead(401).end();
           res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-          return res.end(JSON.stringify(body, clean));
+          return res.end(JSON.stringify(body, owner ? scrubSecrets : clean));
         }
         let p = normalize(join(out, decodeURIComponent(url.pathname)));
-        if (!p.startsWith(out)) { res.writeHead(403); return res.end(); }
+        if ((!p.startsWith(join(out, '/')) && p !== out) || (open && /\.json$/i.test(p))) { res.writeHead(403); return res.end(); }
         const isFile = (f: string) => existsSync(f) && statSync(f).isFile();
         // /connect: Next's export writes connect.html beside a connect/ folder of RSC payloads, so .html beats the folder
         if (!isFile(p)) p = [`${p}.html`, join(p, 'index.html')].find(isFile) ?? '';
@@ -633,7 +723,7 @@ try {
     else await db.query(`DELETE FROM state WHERE k = $1`, [k]);
     console.log(`${k} ${note || '(removed)'}`);
   } else {
-    console.log('usage: node src/cli.ts <init|migrate|sync [--google-full]|import [--force] [file]|ingest <live.jsonl>|embed|search [--since d] [--until d] <query>|stats [--latency|--injected [n]]|daily [YYYY-MM-DD] [--out dir]|vault <init|log|diff|undo>|google <login|status [--dry]|revoke>|retokenize|index-vault [vault]|forget --session <id>|--project <path>|dream [--consolidate]|lint [--dry]|sem [--dry] [--limit n]|brain [--public] [--out file]|brain-serve [--port n] [--share [--hours n] [--no-tunnel] | --open]|publish [--build] [--force]|mute [-]<fid>...|conflict <fid> <fid>:<name>...|identity <project> <fid>|alias <project> <old> <new> <since> [fid] [regex]|annotate <id> <text>>');
+    console.log(USAGE);
   }
   if (!skipped) await health(db, JOB, jobErr);
 } catch (e) {

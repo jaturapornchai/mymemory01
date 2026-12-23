@@ -5,6 +5,7 @@ import type { DataStatus } from '../lib/useBrainData';
 import { fmtBytes, fmtInt } from '../lib/format';
 import { useCountUp } from '../lib/hooks';
 import { setTheme, useTheme } from '../lib/theme';
+import Usage from './Usage';
 
 /**
  * Shape glyph: shape + color together encode the node family (color alone is never enough). Same shapes as the 3D
@@ -71,6 +72,7 @@ function ThemeToggle() {
 /** memo: no prop follows the playhead (stable callbacks, memoized `tools`), so the intro's per-frame page renders skip it */
 export const Header = memo(function Header(props: {
   mode: 'public' | 'local';
+  viewer?: 'owner' | 'visitor';
   status: DataStatus;
   /** replay speed while replaying, null when LIVE */
   replaySpeed: number | null;
@@ -109,6 +111,11 @@ export const Header = memo(function Header(props: {
           {text}
         </span>
         <span className="hud-header__wide">{props.tools}</span>
+        {props.viewer === 'visitor' && <a className="btn access" href="/auth/login">เข้าสู่ระบบ</a>}
+        {props.viewer === 'owner' && <Usage />}
+        {props.viewer === 'owner' && <form action="/auth/logout" method="post">
+          <button type="submit" className="btn access">ออกจากระบบ</button>
+        </form>}
         <ThemeToggle />
         <button type="button" className="btn btn--hud" aria-pressed={props.hud} onClick={props.onHud} title="แสดงหรือซ่อนกิจกรรม บันทึกระบบ การติดตาม และตาราง">
           ข้อมูล

@@ -4,6 +4,7 @@ import { APP_NAME, TYPE_NAME, isApp, upperBound, type BrainEvent, type BrainNode
 import { ago, fmtClock, fmtDate, fmtInt, nodeTitle } from '../lib/format';
 import { shown } from '../lib/hooks';
 import type { BrainStore } from '../lib/store';
+import ReadMemory from './ReadMemory';
 import { Glyph } from './Hud';
 
 const FEED_ROWS = 8;
@@ -214,6 +215,7 @@ export function DetailsPanel(props: { node: BrainNode; store: BrainStore; onClos
       <Facts node={node} hub={hub} />
       <p className="details__links">{kinds.length ? `ลิงก์ · ${kinds.map(([k, n]) => `${LINK_NAME[k as LinkKind]} ${n}`).join(' · ')}` : 'ไม่มีลิงก์'}</p>
       <div className="details__actions">
+        {store.viewer === 'owner' && <ReadMemory key={node.id} node={node.id} store={store} />}
         <button type="button" className="btn" onClick={props.onFocus}>
           บินไปดู
         </button>

@@ -12,6 +12,7 @@ const cred = join(root, 'cred'), archive = join(root, 'archive'), fakeFile = joi
 mkdirSync(cred);
 process.env.MEMHUB_GOOGLE_DIR = cred;
 process.env.MEMHUB_GOOGLE_FAKE = fakeFile;
+process.env.MEMHUB_PRIVATE_SOURCES = '1'; // the user's .env may switch Google off; children inherit this
 const dpapi = { skip: process.platform !== 'win32' && 'DPAPI is Windows-only' };
 test.after(() => rmSync(root, { recursive: true, force: true }));
 

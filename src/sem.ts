@@ -1,4 +1,4 @@
-// Judged synapses (edges kind 'sem'), nightly and incremental: the local Gemma 4 (llama-server, MEMHUB_GEMMA_URL) judges the
+// Judged synapses (edges kind 'sem'), manual and incremental: the local Gemma 4 (llama-server, MEMHUB_GEMMA_URL) judges the
 // top-cosine pairs of visible nodes that no other edge or link joins and that were never judged; rel ≠ none AND strength 3 → a
 // sem edge (w 1). Every verdict, none too, goes to judged_pairs, so a pair is judged once; a deleted source drops its rows.
 // The rule as measured 2026-10-11 (synapse.ts header): candidates = per node its top 8 unconnected pairs with cosine ≥ 0.45,
@@ -13,7 +13,7 @@ import { PRIVATE_TOOLS } from './guard.ts';
 import { MEMORY_PROJECT, MEMORY_VAULT } from './notes.ts';
 
 const K = 8, MIN_COS = 0.45, CROSS_COS = 0.55;
-const LIMIT = 1500; // pairs per night ≈ 35 min at the measured 1.4 s/pair on 2 slots (cli sem --limit n)
+const LIMIT = 1500; // pairs per run ≈ 35 min at the measured 1.4 s/pair on 2 slots (cli sem --limit n)
 const REL = ['same_task', 'fixes', 'explains', 'uses', 'updates', 'none'];
 
 export type Node = { id: number; label: string; text: string };
@@ -45,7 +45,7 @@ async function nodes(db: pg.Pool) {
       FROM (SELECT source_id, text, embedding, row_number() OVER (PARTITION BY source_id ORDER BY seq_from, id) r FROM chunks
             WHERE source_id = ANY($1::bigint[])) x
       WHERE r <= 8 GROUP BY 1`, [rows.slice(i, i + 200).map(dsrc)]);
-    for (const x of r.rows.filter((y) => y.v)) { // no embedded chunk yet: not a node until the next night
+    for (const x of r.rows.filter((y) => y.v)) { // no embedded chunk yet: skipped until embedded
       const v = Float32Array.from(JSON.parse(x.v) as number[]);
       const nrm = Math.hypot(...v) || 1;
       vec.set(x.s, v.map((y) => y / nrm));
@@ -150,7 +150,7 @@ export async function runSem(db: pg.Pool, o: { dry?: boolean; limit?: number; ju
     } catch (e) {
       r.failed++;
       console.log(`sem: ${a}-${b} failed: ${String((e as Error).message ?? e).slice(0, 120)}`);
-      if (++streak >= 5) queue.length = 0; // the server went away: stop, the rest stays pending for the next night
+      if (++streak >= 5) queue.length = 0; // the server went away: stop, the rest stays pending for the next run
       return;
     }
     streak = 0;

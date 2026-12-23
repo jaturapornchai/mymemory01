@@ -14,6 +14,7 @@ process.env.MEMHUB_MEMORY_VAULT = join(tmp, 'vault');
 process.env.MEMHUB_VAULTS = '';
 process.env.MEMHUB_NO_REINDEX = '1';
 process.env.MEMORY_HUB_INTERNAL = '1';
+process.env.MEMHUB_RERANK_URL = ''; // the priors under test, not a live cross-encoder from .env
 const { connect, ROOT } = await import('../src/db.ts');
 const { indexFile } = await import('../src/importer.ts');
 const { saveNote, writeNote, md5, isGlobalFact, MEMORY_VAULT, MEMORY_PROJECT } = await import('../src/notes.ts');
@@ -130,12 +131,13 @@ test('dream neighbour lookup (tier: 0) ranks by similarity, not by the priority 
 });
 
 test('curated slot: the best active fact close to the top result moves up to slot 2', async () => {
-  const pos = async (past = '') => (await search(db, `${past}walrusterm narwhalterm`, { semantic: false, limit: 8 })).hits.findIndex((h) => h.fid === 'Fd0000003') + 1;
+  const pos = async (past = '', currentProject?: string) => (await search(db, `${past}walrusterm narwhalterm`, { semantic: false, limit: 8, currentProject })).hits.findIndex((h) => h.fid === 'Fd0000003') + 1;
   const ratio = RANK.slotRatio;
   try { RANK.slotRatio = 99; assert.ok((await pos()) > 2, 'sanity: on score alone it is below slot 2'); }
   finally { RANK.slotRatio = ratio; }
   assert.equal(await pos('เคย '), RANK.slot, 'a question about the past keeps rank order: the slot');
-  assert.equal(await pos(), 1, 'layers(): a ✓ fact that answers the query goes above the records');
+  assert.equal(await pos(), RANK.slot, 'unknown project does not promote a scoped fact as actionable');
+  assert.equal(await pos('', 'd:/demo'), 1, 'layers(): a ✓ fact that answers the query goes above the records');
 });
 
 test('a fact prints from its head: no "D: # F<id>" title line or wiki link lines, the fact id is the result id', async () => {

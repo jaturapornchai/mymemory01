@@ -36,20 +36,60 @@ const TEXT = `(SELECT t.text_redacted FROM turns t WHERE t.source_id = s.id ORDE
 // A name = a capitalized word or acronym (BC, CHAMP, ObjectBox), not inside a path; generic tech/domain acronyms name nothing.
 const STOP = new Set('ai api ui ux url id db sql json http https ok pr git mcp cli llm os pc ip utc sme dev english thai the this that and for with from use it is if'.split(' '));
 // exclusion of a thing ("ไม่เกี่ยวกับ BC", "ห้ามนำ CHAMP", "ไม่ต้องใช้ Gemma", "not BC"), not "ห้ามแก้ X" (do not edit repo X) or "ไม่ต้อง commit".
-const CUE = /ไม่(?:ได้)?(?:เกี่ยว(?:ข้อง)?|ยุ่ง)(?:กับ)?|ไม่ใช่|ไม่(?:ต้อง)?(?:ใช้|พึ่ง)|เลิกใช้|ยกเลิก(?:การ)?(?:ใช้)?|(?:พร้อม)?ถอด(?=\s+[A-Z])|ห้าม(?:นำ|ใช้|ปน|อ้างอิง|เก็บ(?:ใน)?)?|อย่า(?!ง)|\b(?:not|never|no longer|instead of|without)\b|n't\b/gi;
+const CUE = /ไม่(?:ได้)?(?:เกี่ยว(?:ข้อง)?|ยุ่ง)(?:กับ)?|ไม่ใช่|ไม่(?:ได้|ต้อง)?ใช้|เลิกใช้|ยกเลิก(?:การ)?(?:ใช้)?|(?:พร้อม)?ถอด(?=\s+[A-Z])|ห้าม(?:นำ|ใช้|ปน|อ้างอิง|เก็บ(?:ใน)?|(?:\s*merge\s+\w+\/)?\s*deploy(?:\s*ขึ้น(?:เว็บ|เซิร์ฟเวอร์)?)?)?|อย่า(?!ง)|\b(?:not|never|no longer|instead of|without)\b|n't\b/gi;
 const CLAUSE = /[,;!?()\n]|\.\s|\sbut\s|แต่/i;
 // a clause about the past, a migration source ("ย้ายจาก Firebase"), old/legacy code, cleanup/removal, or task-local/assistant-only scope asserts nothing contradictory now.
 const HIST = /เปลี่ยนชื่อ|rename|แทน|instead|เดิม|ก่อนหน้า|previous|formerly|เคย|พูดว่า|เรียกว่า|\bold\b|\blegacy\b|\bstale\b|เก่าที่(?:ไม่|พยายาม)|ปิด\s+[A-Z]\w+\s+ไปแล้ว|ย้าย(?:[^,;\n]{0,35}\s)?จาก|เปลี่ยน(?:[^,;\n]{0,35}\s)?จาก|ถอด(?:\s+\S+){0,4}\s*ออกจาก|ลบ(?:เนื้อหา|ไฟล์|โค้ด|ตาราง|ส่วน)?(?:\s+\S+){0,4}|ยังไม่มี\s+[A-Z]|ฝังใน\s|ชนกับ\s+[A-Z]|ก่อน\s+deploy|สแกนประวัติ\s+git|\bnot\s+(?:Claude|Codex|Gemini)'s\s+own\s+work\b|ห้าม\s+(?:Claude|Codex|Gemini|Antigravity)\s+[ก-๙]|\b(?:were|was|are|is)\s+(?:removed|dropped|retired|deleted|deprecated)\b|\b(?:retired|deprecated|removed)\s*(?:now|since|\)|$)|\bOn\s+\d{4}-\d\d-\d\d\s+one\s+[A-Z]|สำหรับงาน[^,;\n]*ไม่เกี่ยว|เป็นผู้ช่วย(?:ของ|ใน)|ห้าม\s+Claude\s+ส่งงาน|ไฟล์เดิม\s+drift|ห้ามส่ง\s+batch\s+ให้|ไม่มีเงื่อนไข\s+BTC|ไม่ใช่\s+BTC\//i;
 const RUN = /(?<![\w\\/.:-])[A-Z][A-Za-z0-9]+(?: [A-Z][A-Za-z0-9]*)*(?![\w-])/g;
 const GLUE = /^[\s"'`(]*(?:(?:และ|หรือ|and|or|\/|&)[\s"'`(]*)?$/i;
 // A lowercase English component word right after a capitalized tool ("Playwright keyboard", "MongoDB database model") scopes to that sub-feature, not the whole tool.
-const SUBFEATURE_AFTER = /^\s+(?!(?:and|or|in|on|at|to|for|with|from|by|as|is|are|was|were|not|never|instead|only|via)\b)[a-z][a-z0-9_-]{3,}\b/;
+const SUBFEATURE_AFTER = /^\s+(?!(?:and|or|in|on|at|to|for|with|from|by|as|is|are|was|were|not|never|instead|only|via|since)\b)[a-z][a-z0-9_-]{3,}\b/;
+
+// Distinguish cloud services and version-specific exclusions. A blanket ban still covers a named version.
+function subjectKeys(name: string, rest: string, neg: boolean) {
+  const base = name.split(' ')[0].toLowerCase();
+  if (/^\S+ Cloud\b/i.test(name)) return [base + ' cloud'];
+  const version = rest.match(/^\s+v?(\d+(?:\.\d+)+)\b/i)?.[1];
+  return version ? [base + ' ' + version, ...(neg ? [] : [base])] : [base];
+}
+
+function isMention(prefix: string, suffix: string, key: string) {
+  // Availability and non-dependence don't say whether the project should use the service.
+  if (/(?:ไม่มี|ไม่พึ่ง|ไม่แตะ|(?:has|have)\s+no)\s*$/i.test(prefix) ||
+      /^\s*(?:ไม่ได้แตะ|ไม่แตะ|รอสั่ง|ยังเลือกได้)/.test(suffix)) return true;
+  // A status observation about production isn't permission to deploy.
+  return key === 'production' && !/ห้าม|อนุญาต|สั่ง|ให้|ต้อง|always|must|never|allow/i.test(prefix);
+}
 
 export function polarity(text: string): Map<string, string> {
   const out = new Map<string, string>();
-  const cleaned = text.replace(/^\*\*Why:\*\*[^\n]*/gm, '').replace(/\((?:ฝังใน|ก่อน\s+deploy)[^)]*\)/gi, '');
+  const add = (key: string, side: string) => {
+    if (!STOP.has(key)) out.set(key, out.has(key) && out.get(key) !== side ? 'mix' : side);
+  };
+  // A scheduled deployment and a ban on running its script need review even when
+  // one note only names the shell command. Editing the script is a different action.
+  if (/รายชั่วโมง|ทุก\s*(?:1\s*)?(?:ชั่วโมง|ชม\.)|\bhourly\b/i.test(text)) {
+    const auto = text.match(/(?:(?:^|[\s,;])auto[ -]?deploy\b|deploy\s+อัตโนมัติ)([^,;\n]{0,40})/i);
+    // "deploy อัตโนมัติทุก 1 ชม. ยกเลิกแล้ว" ends the schedule: it agrees with a ban
+    if (auto) add('deploy รายชั่วโมง', /(?<!ไม่|ห้าม)(?:ยกเลิก|(?<!ยก)เลิก(?:ตั้ง|ใช้|ทำ)?)แล้ว/.test(auto[1]) ? 'neg' : 'pos');
+    if (/(?<!เคย)ห้าม(?:รัน|เรียก|ใช้)\s*[\x60'"]?(?:\.\/)?deploy\.(?:sh|cmd|ps1|bat)\b/i.test(text)) add('deploy รายชั่วโมง', 'neg');
+  }
+  // A named runner is distinct from a local installation. Old runbooks also state a
+  // default as "nightly (Provider cloud since ...)" without a configuration assignment.
+  const runner = text.match(/\bMEMHUB_DREAM_RUNNER=(claude|ollama|deepseek|files)\b/i)?.[1]?.toLowerCase();
+  if (runner && runner !== 'ollama' && /เปลี่ยนจาก\s+ollama\s+เป็น\s+/i.test(text)) add('ollama cloud', 'neg');
+  const cleaned = text.replace(/^\*\*Why:\*\*[^\n]*/gm, '').replace(/\((?:ฝังใน|ก่อน\s+deploy)[^)]*\)/gi, '')
+    .replace(/\bOllama cloud\b/gi, 'Ollama Cloud')
+    .replace(/\b[A-Z]\w+ Cloud(?:\s*\([^)]*\))?[^.;\n]{0,60}ยังเลือกได้/g, '')
+    .replace(/\b[A-Z]\w+\s*\([^()\n]*\)[* \t—:-]*ต้องรอคำสั่ง/g, '');
   for (const cl of cleaned.split(CLAUSE)) {
-    if (HIST.test(cl)) continue;
+    const replacement = cl.match(/^\s*(?:ใช้|use)\s+([A-Z][\w-]*(?: Cloud)?)\s+(?:แทน|instead of)\s+([A-Z][\w-]*(?: Cloud)?)\s*$/);
+    if (replacement) {
+      add(subjectKeys(replacement[1], '', false)[0], 'pos');
+      add(subjectKeys(replacement[2], '', true)[0], 'neg');
+      continue;
+    }
+    if (HIST.test(cl) || /ใช้ได้จริงคือ/.test(cl)) continue;
     const cues = new Set([...cl.matchAll(CUE)].map((c) => c.index! + c[0].length));
     let last = -1, negEnd = -1;
     for (const m of cl.matchAll(RUN)) {
@@ -58,9 +98,8 @@ export function polarity(text: string): Map<string, string> {
       const neg = [...cues].some((e) => e <= at && /^[\s"'`(]*$/.test(cl.slice(e, at))) || (negEnd === last && after(negEnd));
       last = at + m[0].length;
       if (neg) negEnd = last;
-      if (STOP.has(k) || SUBFEATURE_AFTER.test(cl.slice(last))) continue;
-      const p = neg ? 'neg' : 'pos';
-      out.set(k, out.has(k) && out.get(k) !== p ? 'mix' : p);
+      if (STOP.has(k) || SUBFEATURE_AFTER.test(cl.slice(last)) || isMention(cl.slice(0, at), cl.slice(last), k)) continue;
+      for (const key of subjectKeys(m[0], cl.slice(last), neg)) add(key, neg ? 'neg' : 'pos');
     }
   }
   return out;
@@ -91,6 +130,11 @@ export function conflictPairs(facts: FactText[], only?: string): { a: string; b:
     for (const n of neg) for (const p of fs) {
       if (pol.get(p.fid)!.get(k) !== 'pos' || (only && n.fid !== only && p.fid !== only) || !sameSubject(n, p)) continue;
       if (!NORM.has(n.kind) && !NORM.has(p.kind)) continue;
+      if (k === 'deploy รายชั่วโมง') {
+        const minute = /(?:รอบ|นาที(?:ที่)?)\s*:([0-5]\d)\b/;
+        const a = claim(n.text).match(minute)?.[1], b = claim(p.text).match(minute)?.[1];
+        if (a && b && a !== b) continue;
+      }
       const [a, b] = n.fid < p.fid ? [n.fid, p.fid] : [p.fid, n.fid];
       if (!out.has(`${a} ${b}`)) out.set(`${a} ${b}`, { a, b, name: k });
     }

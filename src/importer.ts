@@ -129,7 +129,7 @@ export function syncArchive() {
   }
   for (const file of walk(LIVE_DIR)) stats[syncOne(file)]++;
   const tools: Record<string, Record<string, number | string> | string> = {};
-  for (const t of TOOLS) { // one broken app never stops the others
+  for (const t of enabledTools()) { // one broken app never stops the others
     try { tools[t.tool] = t.sync(join(ARCHIVE_ROOT, t.tool)); } catch (e) { tools[t.tool] = `failed: ${(e as Error).message}`; }
   }
   return { ...stats, tools };
@@ -150,6 +150,9 @@ export type ToolModule = {
   parse(path: string): Promise<Parsed | null>;       // null = junk / nothing worth remembering
 };
 export const TOOLS: ToolModule[] = [codex, gemini, antigravity, zcode, lmstudio, kimi, github, google, googleTimeline];
+// Keep disabled parsers registered for toolFor so an explicit import never falls back to Claude.
+const enabled = (t: ToolModule) => process.env.MEMHUB_PRIVATE_SOURCES !== '0' || !PRIVATE_TOOLS.has(t.tool);
+export const enabledTools = () => TOOLS.filter(enabled);
 
 /** sha256 of a file in blocks (archived sessions can be 1 GB). */
 function fileSha(path: string) {
@@ -175,6 +178,7 @@ export const toolFor = (path: string) => TOOLS.find((t) => {
 });
 
 export async function indexToolFile(db: pg.Pool, t: ToolModule, path: string, force = false): Promise<'skip' | 'excluded' | 'indexed' | 'empty'> {
+  if (!enabled(t)) return 'excluded';
   const st = statSync(path);
   const old = (await db.query('SELECT id, size, mtime_ms, sha256 FROM sources WHERE path = $1', [path])).rows[0];
   if (!force && old && Number(old.size) === st.size && Number(old.mtime_ms) === Math.round(st.mtimeMs)) return 'skip';
@@ -708,7 +712,7 @@ export async function indexArchive(db: pg.Pool, force = false) {
       catch (e) { stats.failed++; console.error(`index failed: ${f}: ${(e as Error).message}`); }
     }
   }
-  for (const t of TOOLS) {
+  for (const t of enabledTools()) {
     for (const f of walk(join(ARCHIVE_ROOT, t.tool))) {
       if (!t.isTranscript(f)) continue;
       try { stats[(!force && unchanged(f)) ? 'skip' : await indexToolFile(db, t, f, force)]++; }

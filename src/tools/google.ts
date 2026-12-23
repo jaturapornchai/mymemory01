@@ -435,4 +435,9 @@ export async function parse(path: string): Promise<Parsed | null> {
   return msgs.length ? { sessionId, cwd, kind: 'doc', msgs } : null;
 }
 
-if (import.meta.main && process.argv[2] === 'sync') console.log(JSON.stringify(await run(process.argv[3], { full: process.argv.includes('--full') })));
+if (import.meta.main && process.argv[2] === 'sync') {
+  await import('../db.ts');
+  console.log(JSON.stringify(process.env.MEMHUB_PRIVATE_SOURCES === '0'
+    ? { skipped: 'Google Sync disabled' }
+    : await run(process.argv[3], { full: process.argv.includes('--full') })));
+}

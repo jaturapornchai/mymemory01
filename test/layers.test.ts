@@ -10,6 +10,7 @@ import { join } from 'node:path';
 const tmp = mkdtempSync(join(tmpdir(), 'memhub-layers-'));
 const SCHEMA = `memhub_layers_test_${process.pid}`;
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 process.env.MEMHUB_MEMORY_VAULT = join(tmp, 'vault');
 process.env.MEMHUB_VAULTS = '';
 process.env.MEMHUB_NO_REINDEX = '1';
@@ -18,7 +19,7 @@ const { connect, ROOT } = await import('../src/db.ts');
 const { indexFile } = await import('../src/importer.ts');
 const { writeNote, md5, saveNote, MEMORY_VAULT } = await import('../src/notes.ts');
 const { indexVault } = await import('../src/obsidian.ts');
-const { search, hitLine, snippet, day, deprecatedNames, dateRange } = await import('../src/search.ts');
+const { search, layers, hitLine, snippet, day, deprecatedNames, dateRange } = await import('../src/search.ts');
 const { hitText, briefLine, nowLine } = await import('../src/mcp.ts');
 const { flagsFor } = await import('../src/accuracy.ts');
 const { toTsvector, words } = await import('../src/thai.ts');
@@ -126,23 +127,66 @@ test('layers: ✓ใช้ได้ facts first, บันทึก chats next, 
   assert.match(briefLine(o[0], 'otterport', new Map()), /✓ใช้ได้/);
 });
 
-test('conflict > 7 days: the older side → ✗เลิกใช้ only when the newer side is his words; AI-only or 1 day apart → dates only', async () => {
+test('unknown project: only global facts are actionable, an explicit project restores the scoped verdict', async () => {
+  const local = (await find('heronport heronlog', { currentProject: undefined })).find(h => h.fid === 'Fh0000001')!;
+  assert.equal(local.layer, 'memo');
+  assert.doesNotMatch(hitLine(local), /✓ใช้ได้/);
+  assert.equal((await find('pelicanapp ขั้นตอน', { currentProject: undefined })).find(h => h.fid === 'Fg0000001')!.layer, 'use');
+  assert.equal((await find('heronport heronlog', { currentProject: undefined, project: P })).find(h => h.fid === local.fid)!.layer, 'use');
+});
+
+test('a project fact missing its project path never becomes a global rule', async () => {
+  await guard();
+  await db.query("UPDATE facts SET project = NULL WHERE fid = 'Fh0000001'");
+  try {
+    for (const currentProject of [undefined, P]) {
+      const hit = (await find('heronport heronlog', { currentProject, kind: 'fact' })).find(h => h.fid === 'Fh0000001')!;
+      assert.equal(hit.layer, 'memo');
+      assert.doesNotMatch(hitLine(hit), /global|✓ใช้ได้/);
+      assert.doesNotMatch(briefLine(hit, 'heronport', new Map()), /global|✓ใช้ได้/);
+    }
+  } finally { await db.query("UPDATE facts SET project = $1 WHERE fid = 'Fh0000001'", [P]); }
+});
+
+test('conflicts are evidence only, except an older side superseded by his words after 7 days', async () => {
   const k = await find('kitepay stripe');
   assert.deepEqual(k.map(key), ['Fk0000002', 'Fk0000001']);
-  assert.deepEqual(k.map((x) => x.layer), ['use', 'old']);
+  assert.deepEqual(k.map((x) => x.layer), ['memo', 'old']);
   assert.match(hitLine(k[1]), /น่าจะเลิกใช้: \[Fk0000002\] 2026-09-20 ใหม่กว่า 19 วัน \(คำลุงจืด\) ขัดกันเรื่อง stripe/);
   const s = await find('kiteship dhlexpress');
-  assert.deepEqual(s.map((x) => x.layer), ['use', 'use']);
+  assert.deepEqual(s.map((x) => x.layer), ['memo', 'memo']);
   const older = s.find((x) => x.fid === 'Fk0000003')!;
-  assert.match(hitLine(older), /ขัดกับ \[Fk0000004\] 2026-09-20 ที่ใหม่กว่า 19 วัน แต่เป็น AI-only: ยังใช้ได้ ถามลุงจืดก่อนเลือก/);
+  assert.match(hitLine(older), /ขัดกับ \[Fk0000004\] 2026-09-20 ที่ใหม่กว่า 19 วัน แต่เป็น AI-only: ถามลุงจืดก่อนเลือก/);
   const f = await flagsFor(db, [{ key: 'x', fid: 'Fk0000003', ts: older.ts }], []);
   assert.match(f.get('x')!.tags[0], /⚠CONFLICT ↔ \[Fk0000004\] \(dhlexpress\) · อันนี้ 2026-09-01 · \[Fk0000004\] 2026-09-20 ใหม่กว่า/);
   const m = await find('kitemail smtprelay');
-  assert.deepEqual(m.map((x) => x.layer), ['use', 'use']);
-  assert.ok(m.every((x) => !x.why), 'same week: no verdict');
+  assert.deepEqual(m.map((x) => x.layer), ['memo', 'memo']);
+  for (const hit of m) {
+    assert.match(hitLine(hit), /ขัดกับ/);
+    assert.doesNotMatch(briefLine(hit, 'kitemail', new Map()), /✓ใช้ได้/);
+  }
   const g = await find('kitesync gemmalocal');
   assert.deepEqual(g.map(key), ['Fk0000008', 'Fk0000007']);
   assert.equal(g[1].layer, 'old', '7 d 33 min > 7 days');
+});
+
+test('hidden and retired partners cannot change the verdict, late flags override a cached label', async () => {
+  const scoped = (await find('kitepay stripe', { asOf: '2026-09-15' }))[0];
+  const peer = (await find('kitepay stripe')).find(x => x.fid === 'Fk0000002')!;
+  await layers(db, [scoped], 'kitepay stripe', P, [peer.tool], false);
+  assert.equal(scoped.layer, 'use');
+  assert.equal(scoped.why, undefined);
+  const flag = (await flagsFor(db, [{ key: 'x', fid: scoped.fid, ts: scoped.ts }], [])).get('x')!;
+  scoped.flags = flag.tags;
+  for (const line of [hitLine(scoped), briefLine(scoped, 'kitepay', new Map())]) {
+    assert.doesNotMatch(line, /✓ใช้ได้/);
+    assert.match(line, /⚠CONFLICT/);
+  }
+  await guard();
+  await conflict('Fo0000001', 'Fo0000002', 'otterport');
+  const replacement = (await find('otterport')).find(x => x.fid === 'Fo0000002')!;
+  assert.equal(replacement.layer, 'use');
+  assert.equal(replacement.why, undefined);
 });
 
 test('as_of: a conflict starts affecting verdicts and warnings on the day it becomes valid', async () => {

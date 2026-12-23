@@ -1,7 +1,7 @@
 // node --test for lib/live.ts: runSearch reads the server's "unfamiliar" flag. Run: npm test (in web/).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { runSearch } from './live.ts';
+import { activityCalls, callEvents, runSearch } from './live.ts';
 
 const answer = (body: unknown) => {
   globalThis.fetch = (async () => new Response(JSON.stringify(body), { status: 200 })) as typeof fetch;
@@ -41,4 +41,14 @@ test('runSearch explain: kept field by field; a malformed item is dropped, never
   assert.deepEqual(x.rows, [row]);
   assert.deepEqual(x.linked.map((l) => [l.kind, l.via, l.sim]), [['prov', 1, null]]);
   assert.deepEqual(x.time, { from: '2026-10-01T00:00:00.000Z', to: null, recent: false });
+});
+
+test('anonymous activity discards context, invalid counts, future and expired buckets', () => {
+  const now = 100_000;
+  const event = { kind: 'search', count: 2, t: 99_000 };
+  const calls = activityCalls([{ ...event, client: 'x', query: 'x', project: 'x', hits: [{ node: 'x' }] },
+    { ...event, count: -1 }, { ...event, count: 1.5 }, { ...event, kind: 'constructor' },
+    { ...event, t: now + 1000 }, { ...event, t: 1000 }], now);
+  assert.deepEqual(calls, [{ ...event, client: null, project: null, query: null, ms: null, hits: [] }]);
+  assert.deepEqual(callEvents(calls[0]), []);
 });

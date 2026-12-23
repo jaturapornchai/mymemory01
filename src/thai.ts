@@ -155,7 +155,7 @@ const ASK = new Set('เมื่อ ไหร่ ตอน ไหน ช่ว�
 /** Distinct non-stopword query terms; Latin terms ≥3 chars prefix-match (redact → redaction). */
 export function queryTerms(q: string): Term[] {
   const ws = words(q), kept = ws.filter((w) => !STOP.has(w));
-  const loei = kept.length > 0 && kept.every((w) => ASK.has(w));
+  const loei = ws.includes('เลย') && kept.length > 0 && kept.every((w) => ASK.has(w));
   const out = ws.filter((w) => !STOP.has(w) || (loei && w === 'เลย'));
   // + the province's English name, only where เลย cannot mean "go ahead": the rule above, จ.เลย, จังหวัดเลย (not ไปเที่ยวเลย)
   if (loei || ws.includes('จ.เลย') || ws.some((w, i) => w === 'เลย' && /^(จ\.?|จังหวัด)$/.test(ws[i - 1] ?? ''))) out.push('loei');

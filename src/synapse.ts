@@ -250,7 +250,7 @@ function graphOf(db: pg.Pool): Promise<Graph> {
 export type Seed = { chunkId: string; a: number; sourceId?: number };
 export type AssocFilters = { project?: string; projectFilter?: ProjectFilter; since?: string; until?: string; asOf?: string; kind?: string; before?: Date; own?: { since: Date; tool: string; project: string } };
 export type AssocChunk = { id: string; source_id: string; turn_uuid: string; ts: Date | null; project: string; session_id: string; text: string;
-  tool: string; src_kind: string; status: string | null; fid: string | null; kind: string | null; fact_project: string | null;
+  tool: string; src_kind: string; status: string | null; fid: string | null; kind: string | null; fact_project: string | null; fact_scope?: 'global' | 'project' | null;
   related_projects?: string[] | null; superseded_by: string | null; review_target: string | null; db_stale?: boolean; in_project_family?: boolean };
 export type Assoc = { chunk: AssocChunk; via: string; kind: string; act: number; sim?: number }; // sim = cosine to o.qvec
 
@@ -313,7 +313,7 @@ export async function associate(db: pg.Pool, seeds: Seed[], o: { hide: string[];
     WITH ${PF('$16')}
     SELECT o.ord, c.id, c.source_id, c.turn_uuid, c.ts, c.project, c.session_id, c.text, s.tool, s.kind src_kind,
            CASE WHEN $14::timestamptz IS NOT NULL AND s.status = 'superseded' THEN 'active' ELSE s.status END AS status,
-           fa.fid, fa.kind, fa.project fact_project, fa.related_projects,
+           fa.fid, fa.kind, fa.project fact_project, fa.scope fact_scope, fa.related_projects,
            CASE WHEN $14::timestamptz IS NOT NULL THEN NULL ELSE fa.superseded_by END AS superseded_by,
            fa.review_target,
            EXISTS (SELECT 1 FROM state st WHERE $14::timestamptz IS NULL AND fa.fid IS NOT NULL AND st.k = 'stale:' || fa.fid) AS db_stale,

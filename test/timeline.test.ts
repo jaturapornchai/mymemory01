@@ -10,6 +10,7 @@ import { join } from 'node:path';
 const tmp = mkdtempSync(join(tmpdir(), 'memhub-timeline-'));
 const SCHEMA = `memhub_timeline_test_${process.pid}`; // per run: a fixed name let a concurrent run drop it → writes fell through to public
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 process.env.MEMHUB_MEMORY_VAULT = join(tmp, 'vault');
 process.env.MEMHUB_VAULTS = '';
 process.env.MEMHUB_NO_REINDEX = '1';
@@ -138,7 +139,7 @@ const base = { turn_uuid: 'u', header: 'h', score: 1, uses: 0, last: null, statu
   superseded_by: null, review_target: null, changed_to: null, src_kind: 'main', tool: 'claude', ev_of: null, project: 'd:/demo', session_id: 's1' };
 const d = (s: string) => new Date(s);
 const HITS: any[] = [
-  { ...base, id: 'aaaaaaaaaaaaaaa1', ts: d('2026-09-20T10:00:00Z'), fid: 'F0000000a', kind: 'rule', fact_project: 'd:/demo', project: 'obsidian/memory-hub',
+  { ...base, id: 'aaaaaaaaaaaaaaa1', ts: d('2026-09-20T10:00:00Z'), fid: 'F0000000a', kind: 'rule', layer: 'use', fact_project: 'd:/demo', project: 'obsidian/memory-hub',
     text: 'D: # F0000000a กฎ port\nกฎ: goldenport ของ memhub คือ 7100 เท่านั้น ห้ามใช้ 7200\n- from:: [[x]]', uses: 3, last: d('2026-09-29T00:00:00Z'),
     evidence: [{ ...base, id: 'bbbbbbbbbbbbbbb2', ts: d('2026-09-19T08:00:00Z'), text: `U: ตั้ง goldenport เป็นอะไรดี ${'รายละเอียด detail '.repeat(30)}\nA: ใช้ 7100`, changed_to: ['F0000000c'] },
       { ...base, id: 'bbbbbbbbbbbbbbb3', ts: d('2026-09-18T08:00:00Z'), text: 'U: goldenport again' }] },

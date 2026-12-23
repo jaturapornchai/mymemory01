@@ -4,6 +4,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { channel } from 'node:diagnostics_channel';
 
 let embedCalls = 0;
 const fake = { resident: true, delay: 0, fail: false, aborted: 0 };
@@ -20,7 +21,7 @@ const server = createServer((req, res: ServerResponse) => {
 await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
 process.env.OLLAMA_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 process.env.MEMHUB_EMBED_MODEL = 'bge-m3';
-const { embedQuery, ensureOllama } = await import('../src/embed.ts');
+const { embed, embedQuery, ensureEmbeddingService } = await import('../src/embed.ts');
 after(() => { server.closeAllConnections(); server.close(); });
 const timed = async (waitMs: number) => {
   const t0 = performance.now();
@@ -57,6 +58,7 @@ test('embedder error → keyword-only right away', async () => {
   const { v, ms } = await timed(300);
   assert.equal(v, null);
   assert.ok(ms < 250, `took ${ms} ms`);
+  await assert.rejects(embed(['q']), /^Error: embedding service: boom$/);
 });
 
 test('identical concurrent cached queries share one embed and retry after an error', async () => {
@@ -72,7 +74,28 @@ test('identical concurrent cached queries share one embed and retry after an err
   assert.equal(embedCalls - before, 2);
 });
 
-test('ensureOllama starts offline daemon once and waits for /api/ps', async () => {
+test('connection refused → retry once, then report unavailable', async () => {
+  const { port } = server.address() as AddressInfo;
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  const requests = channel('undici:request:create');
+  let attempts = 0;
+  const count = (event: unknown) => {
+    if ((event as { request: { path: string } }).request.path === '/api/embed') attempts++;
+  };
+  requests.subscribe(count);
+  try {
+    const { v, reason } = await timed(600);
+    assert.equal(v, null);
+    assert.equal(reason, 'unavailable');
+    assert.equal(attempts, 2);
+  } finally {
+    requests.unsubscribe(count);
+    await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+  }
+});
+
+test('ensureEmbeddingService starts offline daemon once and waits for /api/ps', async () => {
   let started = 0, up = false;
   const lazy = createServer((req, res) => {
     if (!up) { req.socket.destroy(); return; }
@@ -81,10 +104,10 @@ test('ensureOllama starts offline daemon once and waits for /api/ps', async () =
   await new Promise<void>((r) => lazy.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${(lazy.address() as AddressInfo).port}`;
   try {
-    const ok = await ensureOllama(url, () => { started++; setTimeout(() => { up = true; }, 100); });
+    const ok = await ensureEmbeddingService(url, () => { started++; setTimeout(() => { up = true; }, 100); });
     assert.equal(ok, true);
     assert.equal(started, 1);
-    assert.equal(await ensureOllama(url, () => { started++; }), true);
+    assert.equal(await ensureEmbeddingService(url, () => { started++; }), true);
     assert.equal(started, 1, 'already online: start() not called again');
   } finally { lazy.closeAllConnections(); lazy.close(); }
 });

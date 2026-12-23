@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 const SCHEMA = `memhub_test_${process.pid}`; // per run: a concurrent run must never drop our schema (writes would fall through to public)
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 const { connect, ROOT } = await import('../src/db.ts');
 const { indexFile } = await import('../src/importer.ts');
 const { search, refreshTermDf } = await import('../src/search.ts');

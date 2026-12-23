@@ -147,12 +147,12 @@ test('a job error naming a local path is stored as <path>: no Windows user name 
   assert.doesNotMatch((await sessionStart('codex')).match(LINE)![0], /Users|AppData/);
 });
 
-test('Ollama down reaches embed as "fetch failed" / ECONNREFUSED → the line says เปิด Ollama', async () => {
+test('offline embedding service gives a backend-neutral hint', async () => {
   await allOk();
   await setHealth('embed', { ok: false, at: ago(1), err: 'fetch failed' });
-  assert.match(await sessionStart(), /^งานเบื้องหลังมีปัญหา \(แจ้งลุงจืดในคำตอบแรก\): embed ล้มเหลว \(เปิด Ollama\): fetch failed$/m);
+  assert.match(await sessionStart(), /^งานเบื้องหลังมีปัญหา \(แจ้งลุงจืดในคำตอบแรก\): embed ล้มเหลว \(ตรวจบริการสร้างเวกเตอร์ในเครื่อง\): fetch failed$/m);
   await setHealth('embed', { ok: false, at: ago(1), err: 'connect ECONNREFUSED 127.0.0.1:11434' });
-  assert.match(await sessionStart(), /embed ล้มเหลว \(เปิด Ollama\)/);
+  assert.match(await sessionStart(), /embed ล้มเหลว \(ตรวจบริการสร้างเวกเตอร์ในเครื่อง\)/);
   await setHealth('embed', { ok: true, at: ago(1) });
 });
 
@@ -164,6 +164,8 @@ test('a quota error names the real cause, not "เปิด Ollama"; a bad DeepS
   let line = (await sessionStart()).match(LINE)![0];
   assert.match(line, /dream ล้มเหลว \(โควตา AI หมด\): ollama 429/);
   assert.doesNotMatch(line, /เปิด Ollama/);
+  await setHealth('dream', { ok: false, at: ago(1), err: 'ollama 500: unavailable' });
+  assert.doesNotMatch((await sessionStart()).match(LINE)![0], /เปิด Ollama|ตรวจบริการสร้างเวกเตอร์/);
   await setHealth('dream', { ok: false, at: ago(1), err: 'deepseek 402: {"error":{"message":"Insufficient Balance"}}' });
   assert.match((await sessionStart()).match(LINE)![0], /dream ล้มเหลว \(โควตา AI หมด\): deepseek 402/);
   await setHealth('dream', { ok: false, at: ago(1), err: 'deepseek 401: {"error":{"message":"Authentication Fails"}}' });
@@ -209,6 +211,16 @@ test('a sync whose source failed or stopped (Google token refresh) counts as fai
   assert.equal(syncFailed({ codex: { copied: 1 }, google: { skipped: 'not logged in: node src/cli.ts google login' } }), false);
   assert.equal(syncFailed({ codex: { copied: 1 }, google: { messages: 3, stopped: 'token refresh failed: HTTP 400 invalid_grant' } }), true);
   assert.equal(syncFailed({ codex: 'failed: EPERM' }), true);
+});
+
+test('a help flag prints the usage and never starts the job (dream --help once started a real dream)', () => {
+  // no database at this port: a job that did start would fail instead of touching anything
+  const env = { ...ENV, MEMHUB_PG_PORT: '1' };
+  for (const args of [['--help'], ['dream', '--help'], ['dream', '--limit', '1', '-h'], ['sync', '--help'], ['publish', '-h']]) {
+    const r = spawnSync(process.execPath, ['--no-warnings', join(ROOT, 'src', 'cli.ts'), ...args], { env, cwd: ROOT, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stdout, /^usage: node src\/cli\.ts </, args.join(' '));
+  }
 });
 
 // 2026-12-23: the Docker disk stalled. PG took connections and answered nothing: the 18:17 sync waited 11 h, its open log file made

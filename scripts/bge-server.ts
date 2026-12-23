@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve } from 'node:path';
+import { keepReranker, rerankReady } from '../src/rerank.ts';
 
 const host = '127.0.0.1';
 const queryPort = 11435, batchPort = 11436;
@@ -69,6 +70,8 @@ const server = createServer(async (req, res) => {
 server.on('error', (e: NodeJS.ErrnoException) => { process.exitCode = e.code === 'EADDRINUSE' ? 0 : 1; });
 
 const model = resolve(import.meta.dirname, '../models/bge-m3.gguf');
+// MEMHUB_BGE_NGL: model layers on the GPU (default 99 = all). 0 or an invalid value = CPU only.
+const ngl = Math.max(0, Number.parseInt(process.env.MEMHUB_BGE_NGL ?? '99', 10) || 0);
 const portFree = (port: number) => new Promise<boolean>((accept) => {
   const probe = createServer();
   probe.once('error', () => accept(false));
@@ -101,12 +104,15 @@ async function loadWorker(port: number, threads: string) {
     }
   }
   const { SystemRoot, PATH, TEMP, TMP, MEMHUB_LLAMA_SERVER } = process.env;
+  // GPU layers > 0 needs a CUDA build of llama-server; 0 hides the GPU and keeps both queues on the CPU.
+  const placement = ngl > 0 ? ['-ngl', String(ngl)] : ['--device', 'none', '-ngl', '0'];
   const worker = spawn(MEMHUB_LLAMA_SERVER || 'llama-server', [
     '-m', model, '--alias', 'bge-m3',
-    '--host', host, '--port', String(port), '--device', 'none', '-ngl', '0', '-t', threads, '-tb', threads,
+    '--host', host, '--port', String(port), ...placement, '-t', threads, '-tb', threads,
     '-c', '8192', '-b', '8192', '-ub', '8192', '--parallel', '1', '--embeddings', '--pooling', 'cls',
     '--no-warmup', '--no-slots', '--no-webui', '--log-disable',
-  ], { windowsHide: true, stdio: 'ignore', env: { SystemRoot, PATH, TEMP, TMP, CUDA_VISIBLE_DEVICES: '-1', LLAMA_API_KEY: key } });
+  ], { windowsHide: true, stdio: 'ignore',
+    env: { SystemRoot, PATH, TEMP, TMP, LLAMA_API_KEY: key, ...(ngl > 0 ? {} : { CUDA_VISIBLE_DEVICES: '-1' }) } });
   worker.on('error', () => process.exit(1));
   worker.on('exit', () => process.exit(1));
   process.on('exit', () => { if (worker.exitCode === null) worker.kill(); });
@@ -120,11 +126,27 @@ async function loadWorker(port: number, threads: string) {
   process.exit(1);
 }
 
+// Optional cross-encoder for search() (src/rerank.ts), beside the embedder so it comes back after a reboot or a crash. Embedding never
+// waits for it. 8 slots of 1024 tokens: 24 snippets in ~110 ms, against ~230 ms in one slot.
+let reranker: ReturnType<typeof spawn> | undefined;
+function startReranker(modelFile: string, port: string) {
+  const { SystemRoot, PATH, TEMP, TMP, MEMHUB_LLAMA_SERVER } = process.env;
+  reranker = spawn(MEMHUB_LLAMA_SERVER || 'llama-server', [
+    '-m', modelFile, '--alias', 'bge-reranker-v2-m3', '--host', host, '--port', port,
+    '-ngl', '99', '-c', '8192', '-b', '2048', '-ub', '2048', '--parallel', '8', '--rerank',
+    '--no-slots', '--no-webui', '--log-disable',
+  ], { windowsHide: true, stdio: 'ignore', env: { SystemRoot, PATH, TEMP, TMP } });
+  return reranker;
+}
+process.on('exit', () => { if (reranker?.exitCode === null) reranker.kill(); });
+
 // Ctrl+C, a closed console or a polite kill would end the process without 'exit', leaving the workers behind.
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'] as const) process.on(signal, () => process.exit(0));
 
 server.listen(11434, host, async () => {
-  // Separate CPU queues keep one large backfill batch from exhausting the 600 ms search deadline.
+  // Separate queues keep one large backfill batch from exhausting the 600 ms search deadline.
   await Promise.all([loadWorker(queryPort, '4'), loadWorker(batchPort, '8')]).catch(() => process.exit(1));
   ready = true;
+  const { MEMHUB_RERANK_MODEL: file, MEMHUB_RERANK_URL: url } = process.env;
+  if (file && rerankReady(url)) void keepReranker(url, () => startReranker(file, new URL(url).port), new AbortController().signal);
 });

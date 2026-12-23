@@ -8,6 +8,7 @@ import { join } from 'node:path';
 
 const SCHEMA = `memhub_cite_test_${process.pid}`;
 process.env.MEMHUB_PG_SCHEMA = SCHEMA;
+process.env.MEMHUB_RERANK_URL = ''; // the ranking under test, not the live reranker from .env: its scores move a little between calls
 process.env.MEMORY_HUB_INTERNAL = '1';
 const { connect, ROOT } = await import('../src/db.ts');
 const { PRIVATE_TOOLS } = await import('../src/guard.ts');
@@ -123,4 +124,9 @@ test('every MCP reply is redacted on the way out: a row stored before its rule e
   const pw = 'Zt8!' + 'qWe4Rk2'; // pragma: allowlist secret
   const out = text(`[S1] ssh root ok, SSH_PASS=${pw} (F1a2b3c4d)`).content[0].text;
   assert.ok(!out.includes(pw) && out.includes('[REDACTED:kv]') && out.includes('F1a2b3c4d'), out);
+});
+
+test('an MCP reply never carries half an emoji (Codex parses JSON strictly: one lone surrogate lost the whole reply)', () => {
+  const reply = text(`…${'💡'.slice(1)} ผลค้นหา 🔥`).content[0].text;
+  assert.equal(reply, '…\ufffd ผลค้นหา 🔥');
 });

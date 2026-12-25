@@ -33,7 +33,7 @@ const KIND_ASSERTIVE = new Set(['rule', 'feedback', 'decision', 'preference']); 
 
 // ---------------- LLM runners ----------------
 
-export type LlmReq = { id: string; system: string; user: string; schema: object };
+export type LlmReq = { id: string; system: string; user: string; schema: object; model?: string }; // model: this request needs that Claude model, not the run's own
 export type Llm = (req: LlmReq) => Promise<unknown>;
 export class Pending extends Error {}
 
@@ -65,7 +65,7 @@ export const claudeRunner = (model = process.env.MEMHUB_DREAM_MODEL ?? 'sonnet',
   try {
     const sys = join(cwd, 'system.md');
     writeFileSync(sys, req.system);
-    const args = ['-p', '--model', model, '--output-format', 'json', '--json-schema', JSON.stringify(req.schema),
+    const args = ['-p', '--model', req.model ?? model, '--output-format', 'json', '--json-schema', JSON.stringify(req.schema),
       '--system-prompt-file', sys, '--tools', '', '--strict-mcp-config', '--disable-slash-commands',
       '--setting-sources', 'project', '--no-session-persistence'];
     const out = await new Promise<string>((resolve, reject) => {
@@ -213,6 +213,9 @@ export const SchemaB = z.object({
 });
 export const SchemaC = z.object({
   ops: z.array(z.object({ n: z.string().regex(/^N\d+$/), stale: z.array(z.string().regex(/^E\d+$/)).max(8), why: z.string().max(160).optional() })),
+});
+export const SchemaV = z.object({
+  checks: z.array(z.object({ v: z.string().regex(/^V\d+$/), why: z.string().max(240).optional(), verdict: z.enum(['replace', 'fix', 'keep', 'misread']), text: z.string().max(1200).nullable().optional() })),
 });
 // DeepSeek's JSON mode has no schema (pilot: one over-long title dropped a whole session): clip at word/cluster boundary, drop only bad facts
 const SessionA = SchemaA.shape.sessions.element;
@@ -392,6 +395,61 @@ async function existingFacts(db: pg.Pool, where: string, params: unknown[]): Pro
   }));
 }
 
+// ---------------- second look before a note goes ----------------
+
+type Side = { text: string; kind: string; project: string; validAt: Date; uuids: string[] };
+/** old stops being current because of next. merged = the one text that replaces both; after = the earlier change of the same list with the same old. */
+export type Change = { op: 'UPDATE' | 'SUPERSEDE' | 'RETIRE'; old: Side; next: Side; merged?: string; after?: number };
+/** replace: old goes. fix: old goes, `text` (old with only the outdated part changed) stands in its place. keep: old stays. misread: next is not what he said. */
+export type Check = { verdict: 'replace' | 'fix' | 'keep' | 'misread'; why: string; text?: string };
+const VERIFY = { model: 'opus', oldLines: 3, newLines: 6, note: 3000 }; // chat lines shown per side, chars of a note shown
+
+/** Only the changes that take a note out of the current ones get this look, by a stronger model than the one that proposed them,
+ *  against what ลุงจืด really wrote: both rules the contradiction round retired by mistake fell to a misread line and to a one-time
+ *  exception, which the two notes alone do not show. Checking every op with a small model made memories worse (arXiv 2608.01619).
+ *  A change left without a verdict is kept back: nothing goes unchecked. Pending propagates. */
+export async function verifyChanges(db: pg.Pool, llm: Llm, changes: Change[]): Promise<Check[]> {
+  if (!changes.length) return [];
+  const rows = (await db.query(
+    `SELECT DISTINCT ON (t.uuid) t.uuid, t.role, t.ts, t.text_redacted text,
+        (SELECT p.text_redacted FROM turns p WHERE p.source_id = t.source_id AND p.seq < t.seq AND p.role = 'assistant' AND p.text_redacted !~ '^\\[' ORDER BY p.seq DESC LIMIT 1) before,
+        (SELECT p.text_redacted FROM turns p WHERE t.role = 'user' AND p.source_id = t.source_id AND p.seq > t.seq AND p.role = 'assistant' AND p.text_redacted !~ '^\\['
+           AND p.seq < coalesce((SELECT min(q.seq) FROM turns q WHERE q.source_id = t.source_id AND q.seq > t.seq AND q.role = 'user'), 2147483647) ORDER BY p.seq DESC LIMIT 1) after
+     FROM turns t JOIN sources s ON s.id = t.source_id
+     WHERE t.uuid = ANY($1) AND s.tool <> 'obsidian' AND s.hide_as IS NULL ORDER BY t.uuid, s.id`,
+    [[...new Set(changes.flatMap((c) => [...c.old.uuids, ...c.next.uuids]))]])).rows;
+  const flat = (t: string) => t.replace(TOOL_LINE, '').trim().replace(/\s*\n\s*/g, ' ');
+  const turns = new Map(rows.map((r) => {
+    const pick = choice(r.text.trim()) ?? choice(r.text.match(/^\[Ask result\] .*$/m)?.[0] ?? '');
+    return [r.uuid as string, { ts: r.ts as Date, user: r.role === 'user' || !!pick, text: flat(pick ?? r.text), before: pick ? '' : flat(r.before ?? ''), after: flat(r.after ?? '') }];
+  }));
+  const side = (name: string, x: Side, max: number, chars: number) => {
+    // his own lines first, the latest of them; then in the order they were said
+    const cited = x.uuids.map((u) => turns.get(u)).filter((t) => t?.text).map((t) => t!)
+      .sort((a, b) => +b.user - +a.user || +b.ts - +a.ts).slice(0, max).sort((a, b) => +a.ts - +b.ts);
+    return [`${name} [${x.kind}, ${projectName(x.project) || 'global'}, valid ${BKK(x.validAt)}]: ${cut(flat(x.text), VERIFY.note)}`,
+      ...cited.flatMap((t) => [...(t.user && t.before ? [`  before: …${t.before.slice(-400)}`] : []), `  ${t.user ? 'U' : 'A'} ${BKK(t.ts)}: ${cut(t.text, chars)}`,
+        ...(t.user && t.after ? [`  after: ${cut(t.after, 400)}`] : [])]),
+      ...(cited.length ? [] : ['  (no chat line)'])];
+  };
+  const user = changes.map((c, i) => [`V${i + 1} ${{ UPDATE: 'merge', SUPERSEDE: 'replace', RETIRE: 'retire' }[c.op]}` +
+      (c.after === undefined ? '' : ` (V${c.after + 1} changes the same OLD first: if it goes through, this one replaces its text too)`),
+    ...side('OLD', c.old, VERIFY.oldLines, 800), ...side('NEW', c.next, VERIFY.newLines, 2000),
+    ...(c.merged ? [`MERGED: ${flat(c.merged)}`] : [])].join('\n')).join('\n\n');
+  const raw = await llm({ id: `V-${sha(user)}`, system: PROMPT('dream-verify'), user, schema: jsonSchema(SchemaV), model: VERIFY.model });
+  const got = new Map<string, Check>();
+  for (const x of z.object({ checks: z.array(z.unknown()) }).safeParse(raw).data?.checks ?? []) {
+    const r = SchemaV.shape.checks.element.safeParse(x && typeof x === 'object' && 'why' in x ? { ...x, why: clip(x.why, 240) } : x);
+    if (!r.success || got.has(r.data.v)) continue;
+    const { v, verdict, why = '' } = r.data, text = r.data.text?.trim(), c = changes[Number(v.slice(1)) - 1];
+    // a fix that changes nothing keeps the old note; one that only repeats the new fact is that fact: old goes for it
+    if (verdict !== 'fix') got.set(v, { verdict, why });
+    else if (!c || !text || md5(text) === md5(c.old.text)) got.set(v, { verdict: 'keep', why });
+    else got.set(v, md5(text) === md5(c.next.text) ? { verdict: 'replace', why } : { verdict, why, text });
+  }
+  return changes.map((_, i) => got.get(`V${i + 1}`) ?? { verdict: 'keep', why: 'no verdict' });
+}
+
 // ---------------- the run ----------------
 
 export type DreamOpts = { llm: Llm; run: string; force?: boolean; limit?: number; now?: Date; log?: (s: string) => void };
@@ -400,7 +458,7 @@ export type DreamStats = Record<string, number>;
 export async function dream(db: pg.Pool, o: DreamOpts): Promise<{ status: 'done' | 'pending' | 'skipped' | 'locked'; stats: DreamStats; pending?: string[] }> {
   const log = o.log ?? console.log;
   const now = o.now ?? new Date();
-  const stats: DreamStats = { sessions: 0, batches: 0, cards: 0, proposed: 0, rejected_ids: 0, dropped: 0, ADD: 0, NOOP: 0, UPDATE: 0, SUPERSEDE: 0, RETIRE: 0, pending_review: 0, kept_user_edit: 0 };
+  const stats: DreamStats = { sessions: 0, batches: 0, cards: 0, proposed: 0, rejected_ids: 0, dropped: 0, ADD: 0, NOOP: 0, UPDATE: 0, SUPERSEDE: 0, RETIRE: 0, kept_old: 0, fixed: 0, misread: 0, pending_review: 0, kept_user_edit: 0 };
   const lock = await db.connect();
   try {
     if (!(await lock.query(`SELECT pg_try_advisory_lock(hashtext(current_schema() || ':memhub-dream')) ok`)).rows[0].ok) return { status: 'locked', stats };
@@ -476,13 +534,16 @@ export async function dream(db: pg.Pool, o: DreamOpts): Promise<{ status: 'done'
     // like the batches, so a files-runner rerun asks the same questions whatever he saved in the meantime.
     plan = { ...plan, stats, missed: [...missed], contraTo: plan.contraTo ?? now.toISOString() };
     await db.query('UPDATE state SET v = $2 WHERE k = $1', [planKey, JSON.stringify(plan)]);
-    const contra = await contradicted(db, { llm: o.llm, to: new Date(plan.contraTo!), now });
+    const contra = await contradicted(db, { llm: o.llm, to: new Date(plan.contraTo!), now, run: o.run });
     if (contra.pending.length) return { status: 'pending', stats, pending: contra.pending };
     stats.RETIRE = contra.retired.length;
+    stats.kept_old += contra.checks.filter((c) => c.verdict === 'keep').length;
+    stats.fixed += contra.retired.filter((c) => c.by).length;
+    stats.misread += contra.checks.filter((c) => c.verdict === 'misread').length;
     if (contra.retired.length) log(`dream contradictions: ${contra.retired.length} older AI-only note(s) retired`);
     await db.query(PLANS_DONE, [planKey]);
     mkdirSync(RUNS_DIR, { recursive: true });
-    appendFileSync(join(RUNS_DIR, `${o.run}.json`), JSON.stringify({ run: o.run, at: now.toISOString(), stats, batches: record, retired: contra.retired }) + '\n');
+    appendFileSync(join(RUNS_DIR, `${o.run}.json`), JSON.stringify({ run: o.run, at: now.toISOString(), stats, batches: record, retired: contra.retired, checks: contra.checks }) + '\n');
     await consolidate(db, now);
     return { status: 'done', stats };
   } finally {
@@ -533,6 +594,9 @@ const markDone = (db: pg.Pool, sessionId: string, v: Record<string, unknown>) =>
 
 type Cand = { n: string; text: string; kind: string; scope: string; lang: string; importance: number; confidence: number;
   validAt: Date; invalidAt: Date | null; uuids: string[]; byUser: boolean; s: string; d: Digest; card: string; E: Existing[] };
+
+/** This change waits for his approval instead of taking effect. */
+const needsHim = (c: Cand, t: Existing) => t.hand || (t.owned && !c.byUser) || (KIND_ASSERTIVE.has(c.kind) && !c.byUser);
 
 async function promoteBatch(db: pg.Pool, o: DreamOpts, b: Batch, rawA: unknown, stats: DreamStats, now: Date, missed: Set<string>) {
   const log = o.log ?? console.log;
@@ -615,6 +679,26 @@ async function promoteBatch(db: pg.Pool, o: DreamOpts, b: Batch, rawA: unknown, 
     }
   }
 
+  // Second look (verifyChanges) at the changes that really take a note away; one that waits for his approval, or an older fact
+  // that arrives late, takes nothing. Kept: the new fact becomes a note of its own beside the old one. Fixed: one text for both, as in a merge.
+  // Misread: he never said it.
+  const risky: { c: Cand; change: Change }[] = [], firstOn = new Map<string, number>();
+  for (const c of cands) {
+    const op = ops.get(c.n);
+    if (!op || (op.op !== 'UPDATE' && op.op !== 'SUPERSEDE')) continue;
+    const t = op.target!, after = firstOn.get(t.fid);
+    if (after === undefined && (needsHim(c, t) || (op.op === 'SUPERSEDE' && c.validAt < t.validAt))) continue;
+    if (after === undefined) firstOn.set(t.fid, risky.length);
+    risky.push({ c, change: { op: op.op, old: t, next: { ...c, project: c.d.project }, merged: op.op === 'UPDATE' ? op.text || c.text : undefined, after } });
+  }
+  const checks = (await verifyChanges(db, o.llm, risky.map((r) => r.change))).map((k, i) => { // Pending propagates
+    const { c, change } = risky[i], { target, links } = ops.get(c.n)!;
+    if (k.verdict === 'keep') { stats.kept_old++; ops.set(c.n, { op: 'ADD', links: [{ e: target!, rel: 'related' }, ...links.filter((l) => l.e.fid !== target!.fid)] }); }
+    if (k.verdict === 'fix') { stats.fixed++; ops.set(c.n, { ...ops.get(c.n)!, op: 'UPDATE', text: k.text }); }
+    if (k.verdict === 'misread') { stats.misread++; ops.set(c.n, { op: 'DROP', links: [] }); }
+    return { n: c.n, op: change.op, e: target!.fid, ...k };
+  });
+
   // Promote: write notes. Only machine-owned keys change; ลุงจืด's own notes are never rewritten.
   const written = new Map<string, string>(), candRel = new Map<string, string>(), noopUuids = new Map<string, string[]>(); // md5 → rel, c.n → rel, rel → uuids
   const replaced = new Map<string, Existing>(); // rel → the note that replaced it this run
@@ -675,8 +759,7 @@ async function promoteBatch(db: pg.Pool, o: DreamOpts, b: Batch, rawA: unknown, 
       const related = global ? [] : [...new Set([...inf.relatedProjects, ...(merged ? [t.project, ...t.related] : [])])].filter((p) => p && p !== project);
       const inh: Fm = { kind, scope: global ? 'global' : 'project', project, tags: [`memhub/${kind}`, `project/${projectSlug(project || undefined)}`],
         ...(related.length ? { related_projects: related } : {}) };
-      const review = t.hand || (t.owned && !c.byUser) || (KIND_ASSERTIVE.has(c.kind) && !c.byUser);
-      if (review) {
+      if (needsHim(c, t)) {
         stats.pending_review++;
         rel = addNote(text, uuids, { ...inh, status: 'pending', review_target: t.fid }, [`- review:: ${op.op} ${link(t.rel)} — ${op.why ?? ''}`]);
       } else if (op.op === 'SUPERSEDE' && c.validAt < t.validAt) { // late-arriving older fact: born superseded (Zep §2.2.3)
@@ -717,13 +800,13 @@ async function promoteBatch(db: pg.Pool, o: DreamOpts, b: Batch, rawA: unknown, 
   if (noCard.length) stats.no_card = (stats.no_card ?? 0) + noCard.length;
   for (const d of b.digests) if (!missed.has(d.sessionId)) await markDone(db, d.sessionId, { run: o.run, card: d.card, upto: d.upto });
   log(`dream batch: ${b.digests.length} sessions, ${cands.length} candidate facts${noCard.length ? `, ${noCard.length} without a card (retried next run)` : ''}`);
-  return { sessions: b.digests.map((d) => d.sessionId), candidates: cands.map((c) => ({ n: c.n, text: c.text, kind: c.kind, uuids: c.uuids, op: ops.get(c.n)?.op, target: ops.get(c.n)?.target?.fid })) };
+  return { sessions: b.digests.map((d) => d.sessionId), candidates: cands.map((c) => ({ n: c.n, text: c.text, kind: c.kind, uuids: c.uuids, op: ops.get(c.n)?.op, target: ops.get(c.n)?.target?.fid })), checks };
 }
 
 // ---------------- contradiction pass ----------------
 
 const CONTRA = { floor: 0.7, near: 5, facts: 40, chars: 1200 }; // cosine floor, older notes per fact, facts a run, chars of a note shown
-export type Retired = { n: string; e: string; why: string };
+export type Retired = { n: string; e: string; why: string; by?: string }; // by: the corrected note that stands in its place, if not n itself
 type Pair = Record<string, any>; // one (newer fact, older note) row of the query below
 
 /** His newer words against the older AI-only facts near them: which of those does the newer fact make untrue now? Pass B judges a
@@ -732,15 +815,15 @@ type Pair = Record<string, any>; // one (newer fact, older note) row of the quer
  *  oldest first, `max` facts a run. Retired: a note the dream wrote that he neither edited nor pinned, of the same project; his
  *  own older words are no candidates, and neither is a rule (user_owned): newer words mostly change one clause of it or allow one
  *  exception, and the judge then dropped the whole rule (both rules among its first 44 retirements still held). */
-export async function contradicted(db: pg.Pool, o: { llm: Llm; to: Date; now?: Date; max?: number }): Promise<{ pending: string[]; retired: Retired[] }> {
+export async function contradicted(db: pg.Pool, o: { llm: Llm; to: Date; now?: Date; max?: number; run?: string }): Promise<{ pending: string[]; retired: Retired[]; checks: (Check & { n: string; e: string })[] }> {
   const now = o.now ?? new Date();
   const from: string | null = (await db.query(`SELECT v->>'upto' upto FROM state WHERE k = 'dream:contra'`)).rows[0]?.upto ?? null;
   const rows: Pair[] = (await db.query(
-    `WITH v AS MATERIALIZED (SELECT f.fid, f.kind, coalesce(f.project, '') project, f.valid_at, f.created_at, f.pinned, f.edited, f.user_owned, f.run, ${SAID('f')} said, s.path,
+    `WITH v AS MATERIALIZED (SELECT f.fid, f.kind, coalesce(f.project, '') project, f.valid_at, f.created_at, f.pinned, f.edited, f.user_owned, f.run, f.source_uuids uuids, ${SAID('f')} said, s.path,
         (SELECT c.embedding FROM chunks c WHERE c.source_id = s.id AND c.embedding IS NOT NULL ORDER BY c.seq_from, c.id LIMIT 1) e,
         (SELECT t.text_redacted FROM turns t WHERE t.source_id = s.id ORDER BY t.seq LIMIT 1) body
       FROM facts f JOIN sources s ON s.id = f.source_id WHERE coalesce(s.status, 'active') = 'active' AND f.kind NOT IN ('card', 'insight')),
-    p AS (SELECT n.fid n, n.kind nkind, n.project, n.valid_at nvalid, n.created_at ncreated, n.body nbody, o.fid e, o.kind ekind, o.valid_at evalid, o.body ebody, o.path epath,
+    p AS (SELECT n.fid n, n.kind nkind, n.project, n.valid_at nvalid, n.created_at ncreated, n.body nbody, n.path npath, n.uuids nuuids, o.fid e, o.kind ekind, o.valid_at evalid, o.body ebody, o.path epath, o.uuids euuids,
         row_number() OVER (PARTITION BY n.fid ORDER BY n.e <=> o.e, o.fid) k
       FROM v n JOIN v o ON o.project = n.project AND o.valid_at < n.valid_at AND NOT o.said AND NOT o.user_owned AND NOT o.pinned AND NOT o.edited AND o.run IS NOT NULL
       WHERE n.said AND n.created_at <= $2 AND ($1::timestamptz IS NULL OR n.created_at > $1::timestamptz) AND n.e <=> o.e <= $3)
@@ -771,8 +854,8 @@ export async function contradicted(db: pg.Pool, o: { llm: Llm; to: Date; now?: D
       return null;
     }
   }));
-  if (pending.length) return { pending, retired };
-  const vault = MEMORY_VAULT.replace(/\\/g, '/'), gone = new Set<string>();
+  if (pending.length) return { pending, retired, checks: [] };
+  const vault = MEMORY_VAULT.replace(/\\/g, '/'), gone = new Set<string>(), stale: { row: Pair; why: string }[] = [];
   for (const a of answers) {
     const fidOf = new Map([...a!.eid].map(([fid, id]) => [id, fid]));
     for (const x of z.object({ ops: z.array(z.unknown()) }).safeParse(a!.raw).data?.ops ?? []) {
@@ -780,18 +863,41 @@ export async function contradicted(db: pg.Pool, o: { llm: Llm; to: Date; now?: D
       if (!r.success) continue;
       for (const id of r.data.stale) {
         const row = a!.pack[Number(r.data.n.slice(1)) - 1]?.find((k) => k.e === fidOf.get(id)); // only an E listed under that N
-        if (!row || gone.has(row.e)) continue;
-        const res = writeNote(row.epath.replace(/\\/g, '/').slice(vault.length + 1), { status: 'superseded', superseded_by: row.n,
-          expired_at: now.toISOString(), invalid_at: new Date(row.nvalid).toISOString(), review_target: '' });
-        if (res !== 'written') continue; // he edited it since the index read it: his
-        gone.add(row.e);
-        retired.push({ n: row.n, e: row.e, why: r.data.why ?? '' });
+        if (row && !stale.some((k) => k.row === row)) stale.push({ row, why: r.data.why ?? '' });
       }
     }
   }
+  const whole = (body: unknown) => String(body ?? '').replace(/^# [^\n]*\n/, '').replace(/^- [\w-]+:: .*$/gm, ''); // the note without its title and links
+  const first = (e: string, i: number) => { const k = stale.findIndex((x) => x.row.e === e); return k < i ? k : undefined; };
+  let checks: (Check & { n: string; e: string })[];
+  try {
+    checks = (await verifyChanges(db, o.llm, stale.map(({ row }, i) => ({ op: 'RETIRE', after: first(row.e, i), old: { text: whole(row.ebody), kind: row.ekind, project: row.project, validAt: row.evalid, uuids: row.euuids },
+      next: { text: whole(row.nbody), kind: row.nkind, project: row.project, validAt: row.nvalid, uuids: row.nuuids } })))).map((k, i) => ({ n: stale[i].row.n, e: stale[i].row.e, ...k }));
+  } catch (e) {
+    if (!(e instanceof Pending)) throw e;
+    return { pending: [e.message], retired, checks: [] };
+  }
+  // One note named stale by two of his facts: gone for good if either makes it so, else its last correction (which carries the earlier one)
+  const order = [...checks.keys()].filter((i) => checks[i].verdict === 'replace' || checks[i].verdict === 'fix')
+    .sort((x, y) => +(checks[x].verdict === 'fix') - +(checks[y].verdict === 'fix') || +stale[y].row.nvalid - +stale[x].row.nvalid);
+  for (const i of order) {
+    const { row, why } = stale[i], fixed = checks[i].text;
+    if (gone.has(row.e) || !existsSync(row.epath)) continue; // deleted since the index read it: nothing to retire
+    const old = row.epath.replace(/\\/g, '/').slice(vault.length + 1), { fm } = parseNote(readFileSync(row.epath, 'utf8'));
+    const by = fixed ? factId(fixed) : row.n, at = new Date(row.nvalid).toISOString();
+    const res = writeNote(old, { status: 'superseded', superseded_by: by, expired_at: now.toISOString(), invalid_at: at, review_target: '' });
+    if (res !== 'written') continue; // he edited it since the index read it: his
+    gone.add(row.e);
+    retired.push({ n: row.n, e: row.e, why, ...(fixed ? { by } : {}) });
+    // the old note's place and sources: still a note an AI wrote, which newer words of his may change again
+    if (fixed) writeNote(factRel(by, fixed, fmStr(fm.scope), fmStr(fm.project)), { ...fm, id: by, md5: md5(fixed), status: 'active', run: o.run ?? fm.run,
+      created_at: now.toISOString(), valid_at: at, invalid_at: '', expired_at: '', superseded_by: '', review_target: '' },
+    `${fixed}\n\n- supersedes:: ${link(old)}\n- related:: ${link(row.npath)}\n`);
+  }
   if (retired.length) { await indexVault(db, MEMORY_VAULT); await resolveLinks(db); }
+  if (retired.some((r) => r.by)) await backfill(db, 8, () => {}).catch(() => 0);
   await db.query(`INSERT INTO state (k, v) VALUES ('dream:contra', jsonb_build_object('upto', $1::text)) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v`, [upto]);
-  return { pending, retired };
+  return { pending, retired, checks };
 }
 
 // ---------------- nightly consolidation (no LLM) ----------------

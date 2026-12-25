@@ -47,10 +47,15 @@ function session(id: string, day: string, said: string[], append = false) {
 }
 
 /** Fake Claude. Pass A: every user line "FACT: x" → a fact citing that turn (+ one bogus T id). Pass B: marker words pick the op.
- *  The contradiction pass (C-): an older fact that pairs LONG with SHORT is stale; it also names an id it was never shown. */
+ *  The contradiction pass (C-): an older fact that pairs LONG with SHORT is stale; it also names an id it was never shown.
+ *  The second look (V-): marker words in the NEW fact pick the verdict, everything else may go. */
 const calls: string[] = [];
 async function fake(req: LlmReq): Promise<unknown> {
   calls.push(req.id);
+  if (req.id.startsWith('V-')) return { checks: req.user.split(/\n\n/).map((blk) => { const next = blk.match(/^NEW .*$/m)![0];
+    const text = next.match(/แก้บางส่วน «(.*?)»/)?.[1];
+    return { v: blk.match(/^V\d+/)![0], why: 'checked', ...(text === undefined ? {} : { text }),
+      verdict: text !== undefined ? 'fix' : /เฉพาะครั้งนี้/.test(next) ? 'keep' : /เข้าใจผิด/.test(next) ? 'misread' : 'replace' }; }) };
   if (req.id.startsWith('C-')) return { ops: req.user.split(/\n\n/).map((blk) => ({ n: blk.match(/^(N\d+)/)![1],
     stale: [...[...blk.matchAll(/^\s+(E\d+).*LONG คู่กับ/gm)].map((m) => m[1]), 'E99'], why: 'test' })) };
   if (req.id.startsWith('A-')) {
@@ -910,7 +915,7 @@ test('contradiction pass: his newer words retire the older AI-only facts they co
   await setVec(['Fc0a7a003'], 1.2);
 
   const asked: LlmReq[] = [];
-  const llm = async (req: LlmReq) => { asked.push(req); return fake(req); };
+  const llm = async (req: LlmReq) => { if (!req.id.startsWith('V-')) asked.push(req); return fake(req); };
   const to = new Date('2026-09-26T00:00:00Z');
   const r = await contradicted(db, { llm, to, now: to });
   assert.deepEqual(r.pending, []);
@@ -954,12 +959,163 @@ test('contradiction pass: a files-runner dream asks it after the last batch; the
   await setVec([later], 1.2, 2); // the same vector as Fc0a7b002
   await answerAll(dir);
   r = await go('2026-09-27T01:00:00Z');
+  assert.match(r.pending!.join(), /^V-[^,]+$/, 'then one second look at what would go');
+  assert.equal((await statusOf('Fc0a7b001')).status, 'active', 'nothing goes before the second look');
+  await answerAll(dir);
+  r = await go('2026-09-27T01:00:00Z');
   assert.equal(r.status, 'done');
   assert.equal(r.stats.RETIRE, 1, JSON.stringify(r.stats));
   assert.deepEqual(await statusOf('Fc0a7b001'), { status: 'superseded', superseded_by: nFid, review_target: null });
   assert.equal((await statusOf('Fc0a7b002')).status, 'active');
   const rec = readFileSync(join(process.env.MEMHUB_DREAM_RUNS!, 'contrarun.json'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1);
   assert.deepEqual(rec.retired, [{ n: nFid, e: 'Fc0a7b001', why: 'test' }]);
+  assert.deepEqual(rec.checks, [{ n: nFid, e: 'Fc0a7b001', verdict: 'replace', why: 'checked' }]);
   const next = await contradicted(db, { llm: fake, to: new Date('2026-09-27T02:00:00Z') });
   assert.deepEqual(next.retired, [{ n: later, e: 'Fc0a7b002', why: 'test' }], 'the note saved meanwhile is judged by the next run, not skipped');
+});
+
+// ---- second look: a stronger model compares a change with his own words before a note goes ----
+const noteOf = (fid: string) => parseNote(readFileSync(join(MEMORY_VAULT, 'facts', notes('facts').find((f) => f.includes(fid))!), 'utf8'));
+const bySession = async (s: string) => (await factRows()).find((x) => x.source_uuids.some((u: string) => u.startsWith(`${s}-`)));
+/** Dream one more chat, keeping the requests of the second look. */
+const lookAt = async (id: string, said: string[], llm = fake) => {
+  const looks: LlmReq[] = [];
+  await indexFile(db, session(id, '2026-09-24', said));
+  const r = await dream(db, { llm: async (req) => { if (req.id.startsWith('V-')) looks.push(req); return llm(req); }, run: `look-${id}`, force: true, now: NOW, log: () => {} });
+  return { looks, stats: r.stats };
+};
+
+test('second look: only a change that takes a note away is asked about, with his own lines; a confirmed one goes through', async () => {
+  const first = await lookAt('look0', ['FACT: looktest ปลาวาฬ เก็บไฟล์ภาพที่ไดรฟ์ H']);
+  assert.equal(first.looks.length, 0, 'an ADD takes nothing away');
+  const old = (await bySession('look0'))!;
+  const { looks, stats } = await lookAt('look1', ['ช่วยดูที่เก็บไฟล์ภาพของ looktest ให้หน่อย', 'FACT: เปลี่ยนแทน looktest ปลาวาฬ เก็บไฟล์ภาพที่ไดรฟ์ K']);
+  assert.equal(looks.length, 1);
+  assert.equal(looks[0].model, 'opus', 'a stronger model than the one that proposed it');
+  assert.match(looks[0].user, /^V1 replace\nOLD \[fact, demo, valid 2026-09-2\d\]: looktest ปลาวาฬ เก็บไฟล์ภาพที่ไดรฟ์ H\n  U 2026-09-2\d: FACT: looktest ปลาวาฬ เก็บไฟล์ภาพที่ไดรฟ์ H\n  after: รับทราบครับ: FACT: looktest ปลาวาฬ เก็บไฟล์ภาพที่ไดรฟ์ H\nNEW \[fact, demo, /);
+  assert.match(looks[0].user, /\n  before: …รับทราบครับ: ช่วยดูที่เก็บไฟล์ภาพของ looktest ให้หน่อย\n  U 2026-09-2\d: FACT: เปลี่ยนแทน looktest/, 'what the AI said before his line');
+  assert.equal((await statusOf(old.fid)).status, 'superseded');
+  assert.deepEqual([stats.SUPERSEDE, stats.kept_old, stats.misread], [1, 0, 0]);
+  const rec = JSON.parse(readFileSync(join(process.env.MEMHUB_DREAM_RUNS!, 'look-look1.json'), 'utf8').trim());
+  assert.deepEqual(rec.batches[0].checks, [{ n: 'N1', op: 'SUPERSEDE', e: old.fid, verdict: 'replace', why: 'checked' }]);
+
+  // a proposal on a note he owns waits for his approval: nothing goes, nothing to check
+  saveNote('ลุงจืดสั่ง: looktest นกฮูก สำรอง ข้อมูล ทุกคืน วันเสาร์', { project: 'd:/demo', kind: 'rule', now: NOW });
+  await indexVault(db, MEMORY_VAULT);
+  await backfill(db, 8, () => {}).catch(() => 0);
+  const own = await lookAt('look2', ['FACT: เปลี่ยนแทน looktest นกฮูก สำรอง ข้อมูล ทุกคืน วันอาทิตย์']);
+  assert.deepEqual([own.looks.length, own.stats.pending_review], [0, 1], JSON.stringify(own.stats));
+});
+
+test('second look: a one-time exception keeps the old note and stands beside it; a misread fact is not written; no verdict = the old note stays', async () => {
+  await lookAt('keep0', ['FACT: looktest เต่าทอง ห้าม ส่งไฟล์ ออก นอกเครื่อง']);
+  const rule = (await bySession('keep0'))!;
+  const kept = await lookAt('keep1', ['FACT: เปลี่ยนแทน looktest เต่าทอง ส่งไฟล์ ออก นอกเครื่องได้ เฉพาะครั้งนี้']);
+  assert.deepEqual([kept.stats.SUPERSEDE, kept.stats.ADD, kept.stats.kept_old], [0, 1, 1], JSON.stringify(kept.stats));
+  assert.equal((await statusOf(rule.fid)).status, 'active');
+  const beside = (await bySession('keep1'))!;
+  assert.equal(beside.status, 'active');
+  const { body } = noteOf(beside.fid);
+  assert.match(body, new RegExp(`- related:: \\[\\[${rule.fid}`));
+  assert.doesNotMatch(body, /supersedes::/);
+
+  const wrong = await lookAt('miss1', ['FACT: เปลี่ยนแทน looktest เต่าทอง ส่งไฟล์ ออก นอกเครื่องได้เสมอ เข้าใจผิด']);
+  assert.deepEqual([wrong.stats.SUPERSEDE, wrong.stats.ADD, wrong.stats.misread], [0, 0, 1], JSON.stringify(wrong.stats));
+  assert.equal(await bySession('miss1'), undefined, 'he never said it: no note');
+  assert.equal((await statusOf(rule.fid)).status, 'active');
+
+  const silent = await lookAt('mute1', ['FACT: เปลี่ยนแทน looktest เต่าทอง ส่งไฟล์ ออก นอกเครื่องได้ทุกวันศุกร์'], (req) => (req.id.startsWith('V-') ? Promise.resolve({ checks: [] }) : fake(req)));
+  assert.deepEqual([silent.stats.SUPERSEDE, silent.stats.kept_old], [0, 1], JSON.stringify(silent.stats));
+  assert.equal((await statusOf(rule.fid)).status, 'active');
+});
+
+test('second look: a half outdated note is replaced by its corrected text; a correction without text, or one that changes nothing, keeps the note', async () => {
+  await lookAt('fix0', ['FACT: looktest ปูเสฉวน เปิด พอร์ต 81 และ ห้าม ปิด ตัวเฝ้า']);
+  const old = (await bySession('fix0'))!, text = 'looktest ปูเสฉวน เปิด พอร์ต 82 และ ห้าม ปิด ตัวเฝ้า';
+  const { stats } = await lookAt('fix1', [`FACT: เปลี่ยนแทน looktest ปูเสฉวน เปิด พอร์ต 82 แก้บางส่วน «${text}»`]);
+  assert.deepEqual([stats.SUPERSEDE, stats.UPDATE, stats.fixed, stats.kept_old], [0, 1, 1, 0], JSON.stringify(stats));
+  const now = (await bySession('fix1'))!, was = await statusOf(old.fid);
+  assert.deepEqual([was.status, was.superseded_by], ['superseded', now.fid]);
+  const { fm, body } = noteOf(now.fid);
+  assert.ok(body.startsWith(`${text}\n`), body);
+  assert.match(body, new RegExp(`- supersedes:: \\[\\[${old.fid}`));
+  assert.equal([fm.source_uuids].flat().length, 2, 'both chats stand behind the corrected text');
+
+  for (const [i, t] of ['', text].entries()) {
+    const r = await lookAt(`fix${i + 2}`, [`FACT: เปลี่ยนแทน looktest ปูเสฉวน เปิด พอร์ต 9${i} แก้บางส่วน «${t}»`]);
+    assert.deepEqual([r.stats.SUPERSEDE, r.stats.UPDATE, r.stats.fixed, r.stats.kept_old], [0, 0, 0, 1], JSON.stringify(r.stats));
+    assert.equal((await statusOf(now.fid)).status, 'active');
+  }
+});
+
+test('second look: two chats changing the same note are told apart; the first one refused, the second still replaces the note itself', async () => {
+  await lookAt('twice0', ['FACT: looktest หมึกยักษ์ ใช้ เครื่องพิมพ์ ชั้น 1']);
+  const old = (await bySession('twice0'))!;
+  await indexFile(db, session('twice1', '2026-09-24', ['FACT: เปลี่ยนแทน looktest หมึกยักษ์ ใช้ เครื่องพิมพ์ ชั้น 2 เฉพาะครั้งนี้']));
+  const { looks } = await lookAt('twice2', ['FACT: เปลี่ยนแทน looktest หมึกยักษ์ ใช้ เครื่องพิมพ์ ชั้น 3']);
+  assert.equal(looks.length, 1, 'one request for the batch');
+  assert.match(looks[0].user, /\n\nV2 replace \(V1 changes the same OLD first: if it goes through, this one replaces its text too\)\n/);
+  const [a, b] = [(await bySession('twice1'))!, (await bySession('twice2'))!];
+  assert.deepEqual([a.status, b.status], ['active', 'active']);
+  assert.equal((await statusOf(old.fid)).superseded_by, b.fid);
+});
+
+test('second look in the contradiction pass: a refused retirement stays, another of his facts may still retire the same note', async () => {
+  await contraFrom('2026-09-28T06:00:00.000Z');
+  const once = saved('lookcontra: เล่น SHORT ขาเดียว เฉพาะครั้งนี้', '2026-09-28T12:00:00Z');
+  const now = saved('lookcontra: เล่น SHORT ขาเดียวตลอดไป', '2026-09-28T13:00:00Z');
+  aiFact('Fc0a7c001', 'lookcontra pair', 'lookcontra: เปิด LONG คู่กับ SHORT ทุกไม้');
+  aiFact('Fc0a7c002', 'lookcontra hedge', 'lookcontra: ต้องมี LONG คู่กับ SHORT เสมอ');
+  await indexVault(db, MEMORY_VAULT);
+  await setVec([once], 0, 4);
+  await setVec(['Fc0a7c002'], -0.5, 4); // near the first fact only
+  await setVec(['Fc0a7c001'], 0.5, 4);
+  await setVec([now], 1, 4);
+  const to = new Date('2026-09-29T00:00:00Z');
+  const r = await contradicted(db, { llm: fake, to, now: to });
+  assert.deepEqual(r.checks.map((c) => [c.n, c.e, c.verdict]).sort(), [[once, 'Fc0a7c001', 'keep'], [once, 'Fc0a7c002', 'keep'], [now, 'Fc0a7c001', 'replace']].sort());
+  assert.deepEqual(r.retired, [{ n: now, e: 'Fc0a7c001', why: 'test' }]);
+  assert.equal((await statusOf('Fc0a7c001')).superseded_by, now);
+  assert.equal((await statusOf('Fc0a7c002')).status, 'active');
+});
+
+test('second look in the contradiction pass: a half outdated note is corrected in its own place and stays an AI note; the later correction wins', async () => {
+  await contraFrom('2026-09-29T06:00:00.000Z');
+  const text = 'lookfix: เปิด LONG คู่กับ SHORT ครั้งละ 3 ไม้ และหยุดเมื่อขาดทุน 5%';
+  const first = saved('lookfix: ครั้งละ 2 ไม้ แก้บางส่วน «lookfix: เปิด LONG คู่กับ SHORT ครั้งละ 2 ไม้»', '2026-09-29T12:00:00Z');
+  const last = saved(`lookfix: ครั้งละ 3 ไม้ แก้บางส่วน «${text}»`, '2026-09-29T13:00:00Z');
+  aiFact('Fc0a7f001', 'lookfix pair', 'lookfix: เปิด LONG คู่กับ SHORT ครั้งละ 1 ไม้ และหยุดเมื่อขาดทุน 5%');
+  await indexVault(db, MEMORY_VAULT);
+  await setVec([first, last, 'Fc0a7f001'], 0, 5);
+  aiFact('Fc0a7f002', 'lookfix gone', 'lookfix: เปิด LONG คู่กับ SHORT ทุกวันจันทร์');
+  await indexVault(db, MEMORY_VAULT);
+  await setVec(['Fc0a7f002'], 0, 5);
+  rmSync(join(MEMORY_VAULT, 'facts/demo/Fc0a7f002 lookfix gone.md')); // he deletes the file before the round ends
+  const to = new Date('2026-09-30T00:00:00Z'), users: string[] = [];
+  const r = await contradicted(db, { llm: (req) => (req.id.startsWith('V-') && users.push(req.user), fake(req)), to, now: to, run: 'fix-run' });
+  assert.match(users[0], /^V1 retire\n[\s\S]*\n\nV3 retire \(V1 changes the same OLD first/);
+  const by = r.retired[0]?.by;
+  assert.deepEqual(r.retired, [{ n: last, e: 'Fc0a7f001', why: 'test', by }]);
+  assert.equal((await statusOf('Fc0a7f001')).superseded_by, by);
+  const { fm, body } = noteOf(by!), old = noteOf('Fc0a7f001').fm;
+  assert.ok(body.startsWith(`${text}\n`), body);
+  assert.match(body, new RegExp(`- supersedes:: \\[\\[Fc0a7f001.*\\n- related:: \\[\\[${last}`));
+  assert.deepEqual([fm.status, fm.kind, fm.project, fm.source_uuids, fm.run], ['active', old.kind, old.project, old.source_uuids, 'fix-run']);
+  assert.equal((await statusOf(last)).status, 'active', 'his own note stays beside it');
+  assert.equal(notes('facts').some((f) => f.includes('Fc0a7f002')), false, 'a deleted note is not written again');
+});
+
+test('dream-files answer: a second look must answer every change; the unpack line names the model it needs', () => {
+  const base = join(tmp, 'V-1'), cli = (...a: string[]) => {
+    try { return execFileSync(process.execPath, ['scripts/dream-files.ts', ...a], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' }); }
+    catch (e) { return (e as { stderr: string }).stderr; }
+  };
+  writeFileSync(`${base}.request.json`, JSON.stringify({ id: 'V-1', system: 's', user: 'V1 merge\nOLD [fact]: a\n\nV2 replace (V1 changes the same OLD first)\nOLD [fact]: b', schema: {}, model: 'opus' }));
+  assert.match(cli('unpack', `${base}.request.json`), /model: opus/);
+  const answer = (checks: unknown[]) => { writeFileSync(`${base}.answer.json`, JSON.stringify({ checks })); return cli('answer', `${base}.request.json`, `${base}.answer.json`); };
+  assert.match(answer([{ v: 'V1', why: 'w', verdict: 'replace' }]), /NO VERDICT for: V2/);
+  assert.match(answer([{ v: 'V1', verdict: 'keep' }, { v: 'V9', verdict: 'keep' }]), /UNKNOWN IDS.*V9/);
+  assert.match(answer([{ v: 'V1', verdict: 'keep' }, { v: 'V2', verdict: 'maybe' }]), /SCHEMA ERRORS/);
+  assert.match(answer([{ v: 'V1', verdict: 'fix' }, { v: 'V2', verdict: 'fix', text: 'b2' }]), /FIX WITHOUT text: V1/);
+  assert.match(answer([{ v: 'V1', why: 'w', verdict: 'replace' }, { v: 'V2', verdict: 'misread' }]), /^ok/);
 });

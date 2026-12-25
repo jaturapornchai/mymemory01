@@ -51,8 +51,9 @@ Do not read the unpacked `.user.txt` yourself: it is large and it is the subagen
 
 Then start one subagent per request, all in ONE message so they run in parallel: Agent tool,
 `subagent_type: "dream-writer"`, no `model` (`.claude/agents/dream-writer.md` says sonnet and gives it the Read and
-Write tools only: text inside a chat cannot make it run a command). Keep sonnet for `B-…` requests too: on a real
-one, haiku rewrote or retired existing notes where sonnet twice did not, and was slower (measured 2026-11-12).
+Write tools only: text inside a chat cannot make it run a command). One exception: when the unpack line ends with
+`/ model: opus` (the `V-…` requests, the last look before an older note is taken away), pass `model: "opus"`, in a
+retry too. Keep sonnet for `B-…` requests: on a real one, haiku rewrote or retired existing notes where sonnet twice did not, and was slower (measured 2026-11-12).
 The whole prompt is these two lines:
 
 > B = D:\memoryhub\tmp\dream\RUN\<id>
@@ -68,14 +69,15 @@ cd /d/memoryhub && node scripts/dream-files.ts answer tmp/dream/RUN/<id>.request
 ```
 
 - `ok → …`: the request is answered (`tmp/dream/RUN/<id>.result.json` exists now).
-- anything else (schema errors, unknown ids, control characters, not JSON, no answer file): start one fresh
+- anything else (schema errors, unknown ids, a change without a verdict, a fix without text, control characters, not
+  JSON, no answer file): start one fresh
   `dream-writer` for that request with the same two lines plus a third, `Errors of the earlier answer:`, followed by
   what the check printed, copied as it is (several lines are fine). Two retries per request at most. Still failing: stop and report the request id. Nothing
   is lost: the chats stay waiting and the 03:30 nightly or tomorrow's run takes them.
 
 Only if the Agent tool says the agent type `dream-writer` does not exist: use `subagent_type: "general-purpose"`,
-`model: "sonnet"` with the brief below, and check the answers the same way. Write the full path in place of every
-`B` (`D:\memoryhub\tmp\dream\RUN\<id>.system.md`, …): given a line `B = …`, a general-purpose agent took the path
+`model: "sonnet"` (`"opus"` for `V-…`) with the brief below, and check the answers the same way. Write the full path
+in place of every `B` (`D:\memoryhub\tmp\dream\RUN\<id>.system.md`, …): given a line `B = …`, a general-purpose agent took the path
 for a folder and found no file (2026-11-12).
 
 > You answer one "dream" request of memory-hub. Read these three files completely:
@@ -99,7 +101,8 @@ cd /d/memoryhub && node --no-warnings src/cli.ts dream --runner files --run RUN 
 
 - `pending` again: back to step 3. The first round asks one request per batch (ids `A-…`); after that each batch
   asks one more (ids `B-…`), one round at a time. When every batch is done the plan may ask one last round
-  (ids `C-…`): his newer facts against older notes an AI wrote. Answer it the same way.
+  (ids `C-…`): his newer facts against older notes an AI wrote. Answer it the same way. A `B-…` or `C-…` round that
+  would take older notes away is followed by one more request (id `V-…`, model opus) that checks those changes.
 - `done`: one plan is finished, but a plan takes at most 40 chats (newest first) and more may be waiting. Go back to
   step 2 and start the next plan: the same command, the run id stays the same. Go to step 5 instead when
   `date +%H%M` is between `0245` and `0445` (the 03:30 nightly takes the rest), or after 5 plans tonight (200 chats;
@@ -121,4 +124,5 @@ cd /d/memoryhub && find tmp/dream -mindepth 1 -maxdepth 1 -type d -name '*-files
 ```
 
 Then one or two Thai lines: the run id, how many chats (`stats.sessions`), and ADD / UPDATE / SUPERSEDE / NOOP / RETIRE from
-`stats`. With more than one plan tonight, say how many plans and add up the numbers of every `done` line.
+`stats`, plus `fixed`, `kept_old` and `misread` (what the last look changed) when they are not 0. With more than one plan
+tonight, say how many plans and add up the numbers of every `done` line.

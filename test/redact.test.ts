@@ -21,6 +21,7 @@ const SECRETS: [string, string][] = [
   ['telegram', '1234567890:' + 'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1'], // pragma: allowlist secret
   ['npm', 'npm_' + 'abcdefghijklmnopqrstuvwxyz0123456789'],
   ['hf', 'hf_' + 'abcdefghijklmnopqrstuvwxyzABCDEF12'],
+  ['featherless', 'rc_' + '0123456789abcdef'.repeat(4)],
   ['hex64', '0x' + '4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318'],
   ['digitalocean', 'dop_v1_' + '4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318'],
   ['ark', 'ark-' + '5f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b-12345'],

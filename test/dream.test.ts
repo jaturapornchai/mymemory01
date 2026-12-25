@@ -723,6 +723,28 @@ test('an UPDATE whose new text is the target itself is a NOOP: the fact is never
   assert.equal(r.stats.UPDATE ?? 0, 0, JSON.stringify(r.stats));
 });
 
+test('a merged note stays readable where the note it replaces was: another project keeps it as related, a global one stays global', async () => {
+  const put = (fid: string, text: string, fm: Record<string, string>) => writeNote(`facts/x/${fid} movetest.md`, { memhub: 'fact', id: fid, kind: 'fact', status: 'active',
+    run: 'move-old', valid_at: '2026-09-01T00:00:00.000Z', created_at: '2026-09-01T00:00:00.000Z', source_uuids: [`${fid}-turn`], ...fm }, `${text}\n`);
+  put('Fae7e8e01', 'movetest zebra clock stored in utc', { scope: 'project', project: 'd:/other' });
+  put('Fae7e8e02', 'movetest walrus picture tool for every app', { scope: 'global', project: '' });
+  await indexVault(db, MEMORY_VAULT);
+  await backfill(db, 8, () => {}).catch(() => 0); // a note without a vector ranks below the neighbours the dream reads
+  const merge = (word: string) => async (req: LlmReq) => {
+    if (!req.id.startsWith('B-')) return fake(req);
+    const e = req.user.match(new RegExp(`^\\s+(E\\d+) .*${word}`, 'm'))![1];
+    return { ops: [...req.user.matchAll(/^(N\d+)/gm)].map((m) => ({ n: m[1], op: 'UPDATE', target: e, text: `movetest ${word} merged text`, why: 'test' })) };
+  };
+  for (const [id, word, line] of [['move1', 'zebra', 'zebra clock stored in utc'], ['move2', 'walrus', 'walrus picture tool for every app']]) {
+    await indexFile(db, session(id, '2026-09-24', [`FACT: movetest ${line}, seen from demo`]));
+    await dream(db, { llm: merge(word), run: `move-${word}`, force: true, now: NOW, log: () => {} });
+  }
+  const at = async (old: string) => (await db.query(`SELECT n.scope, n.project, n.related_projects FROM facts o JOIN facts n ON n.fid = o.superseded_by WHERE o.fid = $1`, [old])).rows[0];
+  assert.deepEqual(await at('Fae7e8e01'), { scope: 'project', project: 'd:/demo', related_projects: ['d:/other'] });
+  const g = await at('Fae7e8e02');
+  assert.deepEqual([g.scope, g.project || ''], ['global', '']);
+});
+
 test('two chats in one run repeating an existing fact both count: the second NOOP keeps the first one\'s provenance', async () => {
   await indexFile(db, session('rep0', '2026-09-24', ['FACT: memhub ใช้ Caddy เป็น reverse proxy บน box77']));
   await run('rep-a');
@@ -878,12 +900,13 @@ test('contradiction pass: his newer words retire the older AI-only facts they co
   aiFact('Fc0a7a005', 'contratest other', 'contratest: บอทเปิด LONG คู่กับ SHORT อีกโปรเจกต์', { project: 'd:/other' });
   aiFact('Fc0a7a006', 'contratest pinned', 'contratest: บอทเปิด LONG คู่กับ SHORT ที่ปักหมุด', { pinned: 'true' });
   aiFact('Fc0a7a007', 'contratest edited', 'contratest: บอทเปิด LONG คู่กับ SHORT ที่เขาแก้');
+  aiFact('Fc0a7a008', 'contratest rule', 'contratest: กฎยืน ห้ามพิมพ์รหัส, บอทเปิด LONG คู่กับ SHORT ตามกฎ', { kind: 'rule' }); // one clause changed: the rest still holds
   const edited = join(MEMORY_VAULT, 'facts/demo/Fc0a7a007 contratest edited.md');
   writeFileSync(edited, readFileSync(edited, 'utf8').replace('ที่เขาแก้', 'ที่เขาแก้เอง'));
   const hisOld = saved('contratest: บอทเปิด LONG คู่กับ SHORT ตามที่สั่งไว้เดิม', '2026-09-02T00:00:00Z'); // his own older words: not AI-only
   await indexVault(db, MEMORY_VAULT);
   await setVec([nFid], 0);
-  await setVec(['Fc0a7a001', 'Fc0a7a002', 'Fc0a7a004', 'Fc0a7a005', 'Fc0a7a006', 'Fc0a7a007', hisOld], 0.5);
+  await setVec(['Fc0a7a001', 'Fc0a7a002', 'Fc0a7a004', 'Fc0a7a005', 'Fc0a7a006', 'Fc0a7a007', 'Fc0a7a008', hisOld], 0.5);
   await setVec(['Fc0a7a003'], 1.2);
 
   const asked: LlmReq[] = [];
@@ -895,11 +918,11 @@ test('contradiction pass: his newer words retire the older AI-only facts they co
   assert.match(asked[0].id, /^C-/);
   assert.match(asked[0].user, /^N1 \[decision, demo, valid 2026-09-25\]: contratest: บอทเล่น SHORT อย่างเดียว ไม่มีขา LONG\n  E\d \[fact, valid 2026-09-01\]: contratest: /);
   for (const w of ['ทุกไม้', 'ช่วงทดสอบ']) assert.ok(asked[0].user.includes(w), `asked about: ${w}`);
-  for (const w of ['บัญชีทดลอง', 'รอบใหม่', 'อีกโปรเจกต์', 'ที่ปักหมุด', 'ที่เขาแก้', 'ตามที่สั่งไว้เดิม']) assert.ok(!asked[0].user.includes(w), `never asked about: ${w}`);
+  for (const w of ['บัญชีทดลอง', 'รอบใหม่', 'อีกโปรเจกต์', 'ที่ปักหมุด', 'ที่เขาแก้', 'ตามกฎ', 'ตามที่สั่งไว้เดิม']) assert.ok(!asked[0].user.includes(w), `never asked about: ${w}`);
   assert.deepEqual(r.retired, [{ n: nFid, e: 'Fc0a7a001', why: 'test' }], 'the id it was never shown (E99) is ignored');
   const gone = (await db.query(`SELECT s.status, f.superseded_by, f.invalid_at FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.fid = 'Fc0a7a001'`)).rows[0];
   assert.deepEqual([gone.status, gone.superseded_by, gone.invalid_at.toISOString()], ['superseded', nFid, '2026-09-25T12:00:00.000Z']);
-  for (const fid of ['Fc0a7a002', 'Fc0a7a003', 'Fc0a7a004', 'Fc0a7a005', 'Fc0a7a006', 'Fc0a7a007', hisOld, nFid])
+  for (const fid of ['Fc0a7a002', 'Fc0a7a003', 'Fc0a7a004', 'Fc0a7a005', 'Fc0a7a006', 'Fc0a7a007', 'Fc0a7a008', hisOld, nFid])
     assert.equal((await statusOf(fid)).status, 'active', fid);
   assert.match(SchemaC.safeParse({ ops: [{ n: 'N1', stale: ['F1'] }] }).error!.issues[0].path.join('.'), /stale/);
 
@@ -911,7 +934,7 @@ test('contradiction pass: his newer words retire the older AI-only facts they co
 test('contradiction pass: a files-runner dream asks it after the last batch; the rerun applies the answer and leaves later notes to the next run', async () => {
   await contraFrom('2026-09-26T06:00:00.000Z');
   const nFid = saved('contrarun: กฎใหม่ให้เล่น SHORT อย่างเดียว', '2026-09-26T12:00:00Z', 'rule');
-  aiFact('Fc0a7b001', 'contrarun pair', 'contrarun: กฎคือเปิด LONG คู่กับ SHORT', { kind: 'rule' }); // a rule the dream recorded yields to his newer words
+  aiFact('Fc0a7b001', 'contrarun pair', 'contrarun: วิธีเล่นคือเปิด LONG คู่กับ SHORT', { kind: 'decision' }); // a decision the dream recorded yields to his newer words
   aiFact('Fc0a7b002', 'contrarun hedge', 'contrarun: ทุกไม้ต้องมี LONG คู่กับ SHORT เพื่อกันความเสี่ยง');
   await indexVault(db, MEMORY_VAULT);
   await setVec([nFid], 0, 2); // plane 2: the notes the test above left active are not near

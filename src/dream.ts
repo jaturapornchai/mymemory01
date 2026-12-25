@@ -16,7 +16,7 @@ import { offsiteBackend, PRIVATE_TOOLS } from './guard.ts';
 import { hideDreamed, projectName } from './importer.ts';
 import { inferFactProject } from './projects.ts';
 import { redactOffsite } from './redact.ts';
-import { fileName, type Fm, inheritKind, isEdited, isHis, md5, MEMORY_PROJECT, MEMORY_VAULT, parseNote, projectSlug, sha, writeNote } from './notes.ts';
+import { fileName, type Fm, fmStr, inheritKind, isEdited, isHis, md5, MEMORY_PROJECT, MEMORY_VAULT, parseNote, projectSlug, sha, writeNote } from './notes.ts';
 import { indexVault, resolveLinks } from './obsidian.ts';
 import { day, deprecatedNames, GAP_DAYS, HIS, hiddenNameMask, SAID, search } from './search.ts';
 import { rebuildSynapses } from './synapse.ts';
@@ -377,15 +377,16 @@ const factRel = (fid: string, text: string, scope: string, project: string) =>
 export const hubName = (project: string) => `${project ? projectSlug(project) : 'global'} hub`; // no project = the global hub
 const link = (rel: string) => `[[${basename(rel, '.md')}]]`;
 
-type Existing = { fid: string; kind: string; status: string | null; text: string; rel: string; owned: boolean; hand: boolean; pinned: boolean; validAt: Date; uuids: string[]; proof: number };
+type Existing = { fid: string; kind: string; status: string | null; text: string; rel: string; owned: boolean; hand: boolean; pinned: boolean; validAt: Date; uuids: string[]; proof: number; global: boolean; project: string; related: string[] };
 
 async function existingFacts(db: pg.Pool, where: string, params: unknown[]): Promise<Existing[]> {
   return (await db.query(
     `SELECT f.fid, f.kind, s.status, f.user_owned owned, (f.edited OR f.pinned OR f.run IS NULL) hand, f.pinned, f.valid_at, f.source_uuids uuids,
+            f.scope = 'global' global, coalesce(f.project, '') project, coalesce(f.related_projects, '{}') related,
             greatest(cardinality(f.session_ids), 1)::int proof, s.path,
             (SELECT t.text_redacted FROM turns t WHERE t.source_id = s.id LIMIT 1) body
      FROM facts f JOIN sources s ON s.id = f.source_id WHERE ${where}`, params)).rows.map((r) => ({
-    fid: r.fid, kind: r.kind, status: r.status, owned: r.owned, hand: r.hand, pinned: r.pinned, validAt: r.valid_at, uuids: r.uuids, proof: r.proof,
+    fid: r.fid, kind: r.kind, status: r.status, owned: r.owned, hand: r.hand, pinned: r.pinned, validAt: r.valid_at, uuids: r.uuids, proof: r.proof, global: r.global, project: r.project, related: r.related,
     rel: r.path.replace(/\\/g, '/').slice(MEMORY_VAULT.replace(/\\/g, '/').length + 1),
     text: String(r.body ?? '').replace(/^# [^\n]*\n/, '').split('\n\n- ')[0].trim(),
   }));
@@ -579,7 +580,8 @@ async function promoteBatch(db: pg.Pool, o: DreamOpts, b: Batch, rawA: unknown, 
     }
     seenMd5.set(h, c);
     // tier 0: neighbours by similarity only (the priority tier pushed owned notes above closer dream facts → duplicate ADDs)
-    const { hits } = await search(db, c.text, { project: MEMORY_PROJECT, limit: 12, semantic: true, perSession: 1, tier: 0 });
+    // facts: session cards and hub notes took slots here and were dropped below, which left 1 fact in 4 with fewer than 5 neighbours
+    const { hits } = await search(db, c.text, { project: MEMORY_PROJECT, limit: 12, semantic: true, perSession: 1, tier: 0, facts: true });
     const fids = [...new Set(hits.filter((x) => x.fid && x.kind !== 'card' && x.status !== 'superseded' && x.status !== 'rejected').map((x) => x.fid!))].slice(0, 5);
     c.E = fids.length ? await existingFacts(db, 'f.fid = ANY($1)', [fids]) : [];
     if (!c.E.length) ops.set(c.n, { op: 'ADD', links: [] });
@@ -644,7 +646,7 @@ async function promoteBatch(db: pg.Pool, o: DreamOpts, b: Batch, rawA: unknown, 
         return prev;
       }
       const fid = factId(text);
-      const rel = factRel(fid, text, effScope, effProj);
+      const rel = factRel(fid, text, fmStr(fm.scope) || effScope, fm.scope ? fmStr(fm.project) : effProj);
       const res = writeNote(rel, { ...base, id: fid, md5: h, status: 'active', valid_at: c.validAt.toISOString(),
         invalid_at: c.invalidAt?.toISOString() ?? '', expired_at: '', superseded_by: '', review_target: '', source_uuids: uuids, ...fm }, body(text, extra));
       if (res === 'kept-user-edit') stats.kept_user_edit++;
@@ -667,19 +669,24 @@ async function promoteBatch(db: pg.Pool, o: DreamOpts, b: Batch, rawA: unknown, 
       const uuids = op.op === 'UPDATE' ? [...new Set([...c.uuids, ...t.uuids])] : c.uuids;
       // a note ลุงจืด wrote/edited/pinned is never changed; a dream-recorded rule yields only to ลุงจืด's own newer words
       const kind = inheritKind(c.kind, [t.kind]);
-      const inhKind = kind !== c.kind ? { kind, tags: [`memhub/${kind}`, `project/${projectSlug(effProj || undefined)}`] } : {};
+      // a merged note still says what the old one said, so it is read wherever that one was: a rule of one project updated
+      // from another project's chat was filed there alone and left its own project's searches, a global one left everybody else's
+      const merged = op.op === 'UPDATE', global = effScope === 'global' || (merged && t.global), project = global ? '' : effProj;
+      const related = global ? [] : [...new Set([...inf.relatedProjects, ...(merged ? [t.project, ...t.related] : [])])].filter((p) => p && p !== project);
+      const inh: Fm = { kind, scope: global ? 'global' : 'project', project, tags: [`memhub/${kind}`, `project/${projectSlug(project || undefined)}`],
+        ...(related.length ? { related_projects: related } : {}) };
       const review = t.hand || (t.owned && !c.byUser) || (KIND_ASSERTIVE.has(c.kind) && !c.byUser);
       if (review) {
         stats.pending_review++;
-        rel = addNote(text, uuids, { ...inhKind, status: 'pending', review_target: t.fid }, [`- review:: ${op.op} ${link(t.rel)} — ${op.why ?? ''}`]);
+        rel = addNote(text, uuids, { ...inh, status: 'pending', review_target: t.fid }, [`- review:: ${op.op} ${link(t.rel)} — ${op.why ?? ''}`]);
       } else if (op.op === 'SUPERSEDE' && c.validAt < t.validAt) { // late-arriving older fact: born superseded (Zep §2.2.3)
-        rel = addNote(text, uuids, { ...inhKind, status: 'superseded', superseded_by: t.fid, expired_at: now.toISOString(), invalid_at: t.validAt.toISOString() },
+        rel = addNote(text, uuids, { ...inh, status: 'superseded', superseded_by: t.fid, expired_at: now.toISOString(), invalid_at: t.validAt.toISOString() },
           [`- superseded_by:: ${link(t.rel)}`]);
       } else {
-        rel = addNote(text, uuids, { ...inhKind }, [`- supersedes:: ${link(t.rel)}`]);
+        rel = addNote(text, uuids, { ...inh }, [`- supersedes:: ${link(t.rel)}`]);
         const newFid = parseNote(readFileSync(join(MEMORY_VAULT, rel), 'utf8')).fm.id as string;
         if (writeNote(t.rel, { status: 'superseded', superseded_by: newFid, expired_at: now.toISOString(), invalid_at: c.validAt.toISOString(), review_target: '' }) === 'kept-user-edit') stats.kept_user_edit++;
-        replaced.set(t.rel, { ...t, fid: newFid, text, rel, validAt: c.validAt, uuids, owned: false, hand: false, pinned: false });
+        replaced.set(t.rel, { ...t, fid: newFid, text, rel, validAt: c.validAt, uuids, owned: false, hand: false, pinned: false, global, project, related });
       }
     }
     candRel.set(c.n, rel);
@@ -723,18 +730,19 @@ type Pair = Record<string, any>; // one (newer fact, older note) row of the quer
  *  dreamed fact against five neighbours and names one target, and a memory_save note is never judged at all, so a note an AI wrote
  *  stayed current beside the decision of his that reversed it. Every fact is asked about once (the watermark `dream:contra`),
  *  oldest first, `max` facts a run. Retired: a note the dream wrote that he neither edited nor pinned, of the same project; his
- *  own older words are no candidates. */
+ *  own older words are no candidates, and neither is a rule (user_owned): newer words mostly change one clause of it or allow one
+ *  exception, and the judge then dropped the whole rule (both rules among its first 44 retirements still held). */
 export async function contradicted(db: pg.Pool, o: { llm: Llm; to: Date; now?: Date; max?: number }): Promise<{ pending: string[]; retired: Retired[] }> {
   const now = o.now ?? new Date();
   const from: string | null = (await db.query(`SELECT v->>'upto' upto FROM state WHERE k = 'dream:contra'`)).rows[0]?.upto ?? null;
   const rows: Pair[] = (await db.query(
-    `WITH v AS MATERIALIZED (SELECT f.fid, f.kind, coalesce(f.project, '') project, f.valid_at, f.created_at, f.pinned, f.edited, f.run, ${SAID('f')} said, s.path,
+    `WITH v AS MATERIALIZED (SELECT f.fid, f.kind, coalesce(f.project, '') project, f.valid_at, f.created_at, f.pinned, f.edited, f.user_owned, f.run, ${SAID('f')} said, s.path,
         (SELECT c.embedding FROM chunks c WHERE c.source_id = s.id AND c.embedding IS NOT NULL ORDER BY c.seq_from, c.id LIMIT 1) e,
         (SELECT t.text_redacted FROM turns t WHERE t.source_id = s.id ORDER BY t.seq LIMIT 1) body
       FROM facts f JOIN sources s ON s.id = f.source_id WHERE coalesce(s.status, 'active') = 'active' AND f.kind NOT IN ('card', 'insight')),
     p AS (SELECT n.fid n, n.kind nkind, n.project, n.valid_at nvalid, n.created_at ncreated, n.body nbody, o.fid e, o.kind ekind, o.valid_at evalid, o.body ebody, o.path epath,
         row_number() OVER (PARTITION BY n.fid ORDER BY n.e <=> o.e, o.fid) k
-      FROM v n JOIN v o ON o.project = n.project AND o.valid_at < n.valid_at AND NOT o.said AND NOT o.pinned AND NOT o.edited AND o.run IS NOT NULL
+      FROM v n JOIN v o ON o.project = n.project AND o.valid_at < n.valid_at AND NOT o.said AND NOT o.user_owned AND NOT o.pinned AND NOT o.edited AND o.run IS NOT NULL
       WHERE n.said AND n.created_at <= $2 AND ($1::timestamptz IS NULL OR n.created_at > $1::timestamptz) AND n.e <=> o.e <= $3)
     SELECT * FROM p WHERE k <= $4 ORDER BY ncreated, n, k`, [from, o.to, 1 - CONTRA.floor, CONTRA.near])).rows;
   const groups = [...Map.groupBy(rows, (r) => r.n as string).values()];

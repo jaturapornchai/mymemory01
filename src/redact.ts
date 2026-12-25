@@ -31,6 +31,7 @@ const RULES: Rule[] = [
   { kind: 'telegram', re: /\b\d{8,10}:AA[A-Za-z0-9_-]{30,}/g },
   { kind: 'npm', re: /\bnpm_[A-Za-z0-9]{36}\b/g },
   { kind: 'hf', re: /\bhf_[A-Za-z0-9]{30,}\b/g },
+  { kind: 'featherless', re: /\brc_[0-9a-f]{40,}\b/g },
   { kind: 'hex64', re: /\b0x[0-9a-fA-F]{64}\b/g },
   { kind: 'digitalocean', re: /\bdo[opr]_v1_[0-9a-f]{64}\b/g },
   { kind: 'ark', re: /\bark-(?=(?:[\w-]*\d){4})[0-9a-z-]{30,}/gi }, // BytePlus/Volcengine Ark keys (hex+dash: entropy rule skips them)

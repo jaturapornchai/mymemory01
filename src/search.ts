@@ -63,6 +63,7 @@ export type SearchOpts = { project?: string; since?: string; until?: string; asO
   own?: { since: Date; tool: string; project: string };
   qvec?: string;      // precomputed halfvec for replaying the same search against different filters (internal only)
   tier?: number;      // priority boost τ (default RANK.tier); dream's neighbour lookup passes 0 = pure similarity
+  facts?: boolean;    // only fact notes (no session card, chat, hub): the dream's neighbour lookup, where cards took the 20 slots a search has
   now?: Date;         // anchor of relative time in the query (timeWindow); default before ?? now (eval: the frozen clock)
   showPrivate?: boolean;   // include PRIVATE_TOOLS (Gmail/Docs/Maps timeline): only for a caller guard.privateOk allows
   explain?: boolean };     // brain view's test ask (brain-live.ts tracer): also return what each step saw; the MCP never sets it
@@ -249,6 +250,7 @@ const HIDE = (p: string, kind: string, asOf: string, owner: boolean) => `hide AS
     CASE ${kind}::text
       WHEN 'chat' THEN tool = 'obsidian'
       WHEN 'note' THEN tool <> 'obsidian' OR id IN (SELECT source_id FROM facts)
+      WHEN '_facts' THEN id NOT IN (SELECT source_id FROM facts WHERE kind <> 'card')
       ELSE id NOT IN (SELECT source_id FROM facts WHERE kind = ${kind}::text)
     END)
   UNION ALL SELECT f.source_id FROM facts f JOIN sources s ON s.id = f.source_id
@@ -465,7 +467,7 @@ export async function search(db: pg.Pool, query: string, o: SearchOpts = {}, own
   if (o.kind !== undefined && !(SEARCH_KINDS as readonly string[]).includes(o.kind)) {
     throw new Error(`kind must be one of ${SEARCH_KINDS.join(', ')} (got ${JSON.stringify(o.kind)})`);
   }
-  const kind = o.kind ?? null;
+  const kind = o.facts ? '_facts' : o.kind ?? null;
   const limit = Math.min(Math.max(o.limit ?? 6, 1), 20); // MCP schema caps callers at 8; eval uses up to 20
   // tier 0 = dream's similarity-only neighbour lookup: no time boost, terms untouched
   const tw = o.tier === 0 ? { recent: false, rest: query } : timeWindow(query, asOf ? new Date(Date.parse(asOf) - 1) : o.now ?? o.before ?? new Date());
